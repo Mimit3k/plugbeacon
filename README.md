@@ -46,7 +46,7 @@ The GUI can:
 1. Clone the project:
 
    ```sh
-   git clone https://github.com/YOUR-NAME/plugbeacon.git
+   git clone git@github.com:Mimit3k/plugbeacon.git
    cd plugbeacon
    ```
 
