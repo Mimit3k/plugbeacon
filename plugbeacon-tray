@@ -1,0 +1,9 @@
+#!/bin/sh
+# Run the PlugBeacon tray indicator without the main window.
+#
+# The GUI creates its own tray icon; this launcher is for people who want to
+# supervise the background service without keeping the window open.
+set -e
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+cd "$HERE"
+exec python3 -m plugbeacon.tray "$@"

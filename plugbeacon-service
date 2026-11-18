@@ -1,0 +1,26 @@
+#!/bin/sh
+# Run the PlugBeacon background radio + schedule service.
+#
+# Normally started by the GUI or by ./plugbeacon-ctl service start.  systemd
+# can also run this launcher directly (see README.md).
+set -e
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+cd "$HERE"
+
+# Prefer an explicit interpreter, then a system Python that already has the
+# mesh and BlueZ bindings, then the project mesh environment.  The setup
+# script uses distribution packages on Debian/Ubuntu, so no .venv is normally
+# present; environments created by older versions still work as a fallback.
+PYTHON=${PLUGBEACON_SERVICE_PYTHON:-${GLOBEPLUG_SERVICE_PYTHON:-}}
+if [ -z "$PYTHON" ]; then
+    if python3 -c 'import sys, importlib.util as u; raise SystemExit(0 if sys.version_info >= (3, 12) and all(u.find_spec(n) for n in ("bleak", "cryptography", "dbus", "gi")) else 1)' \
+            >/dev/null 2>&1; then
+        PYTHON=python3
+    elif [ -x "$HERE/.venv/bin/python" ]; then
+        PYTHON="$HERE/.venv/bin/python"
+    else
+        PYTHON=python3
+    fi
+fi
+
+exec "$PYTHON" -m plugbeacon.service "$@"

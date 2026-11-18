@@ -1,0 +1,11 @@
+#!/bin/sh
+# Control PlugBeacon devices, the background service, and schedules.
+#
+#   ./plugbeacon-ctl on
+#   ./plugbeacon-ctl off DC:23:4F:4E:BF:05
+#   ./plugbeacon-ctl service start|stop|restart|status|log
+#   ./plugbeacon-ctl schedule add --name Morning --action on --time 07:00 --days weekdays
+set -e
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+cd "$HERE"
+exec python3 -m plugbeacon.ctl "$@"

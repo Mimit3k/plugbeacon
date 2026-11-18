@@ -1,0 +1,31 @@
+#!/bin/sh
+# Launch the PlugBeacon GUI.
+#
+# On a normal Linux install the only extra packages are python3-tk and
+# python3-dbus.  If Tkinter is not installed system-wide, the launcher looks
+# for an extracted copy in vendor/tk or at $PLUGBEACON_TK (the old
+# $GLOBEPLUG_TK is still honoured).
+set -e
+
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+cd "$HERE"
+
+if ! python3 -c 'import tkinter' >/dev/null 2>&1; then
+    for candidate in \
+        "${PLUGBEACON_TK:-${GLOBEPLUG_TK:-}}" \
+        "$HERE/vendor/tk"
+    do
+        [ -n "$candidate" ] || continue
+        [ -d "$candidate/tkinter" ] || continue
+        trial="$candidate:$candidate/lib-dynload${PYTHONPATH:+:$PYTHONPATH}"
+        # Only use the fallback if this python3 can actually import it
+        # (an extracted Tk from another Python version will not work).
+        if PYTHONPATH="$trial" python3 -c 'import tkinter' >/dev/null 2>&1; then
+            PYTHONPATH="$trial"
+            export PYTHONPATH
+            break
+        fi
+    done
+fi
+
+exec python3 -m plugbeacon.gui "$@"

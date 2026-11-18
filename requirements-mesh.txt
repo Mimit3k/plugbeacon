@@ -1,0 +1,35 @@
+# Optional Bluetooth SIG Mesh dependencies for PlugBeacon.
+#
+# On Debian/Ubuntu, ./plugbeacon-setup asks whether to manage mesh bulbs and
+# installs the distribution packages python3-bleak, python3-cryptography and
+# python3-bleak-retry-connector.  No virtual environment is needed there.
+# On other systems, or when those packages are unavailable, setup falls back
+# to a project .venv and installs this file (use --mesh/--no-mesh for a
+# non-interactive answer).
+#
+# Mesh bulbs need Python 3.12 or newer.  `bleak` and `cryptography` are
+# required; `bleak-retry-connector` is recommended but optional (the mesh
+# bearer falls back to plain bleak if it is missing).
+#
+# Debian/Ubuntu without a virtual environment:
+#
+#   sudo apt install python3-bleak python3-bleak-retry-connector \
+#       python3-cryptography python3-dbus python3-gi python3-tk bluez
+#
+# Fallback virtual environment (must still see the system Tkinter, D-Bus and
+# PyGObject bindings):
+#
+#   sudo apt install python3-venv python3-dbus python3-gi python3-tk bluez
+#   python3 -m venv --system-site-packages .venv
+#   .venv/bin/python -m pip install -r requirements-mesh.txt
+#
+# Then run PlugBeacon with the same interpreter (or set
+# PLUGBEACON_SERVICE_PYTHON).  If the system Python has the mesh packages,
+# PlugBeacon uses it; otherwise it falls back to a project .venv.
+#
+# Windows: install these into the same Python that runs PlugBeacon.  Mesh
+# uses the normal Windows Bluetooth stack via WinRT, so a dedicated WinUSB
+# raw-HCI dongle cannot also serve mesh; use a second adapter for bulbs.
+cryptography>=42
+bleak>=0.22
+bleak-retry-connector>=3

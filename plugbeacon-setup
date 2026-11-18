@@ -1,0 +1,881 @@
+#!/usr/bin/env bash
+# plugbeacon-setup — check and prepare a Linux machine for PlugBeacon.
+#
+# Usage:
+#   ./plugbeacon-setup              # check, then offer to fix what is missing
+#   ./plugbeacon-setup --check      # report only; change nothing
+#   ./plugbeacon-setup --yes        # do not prompt (mesh stays skipped)
+#   ./plugbeacon-setup --mesh       # set up optional Bluetooth Mesh bulbs
+#   ./plugbeacon-setup --no-mesh    # skip optional Bluetooth Mesh bulbs
+#   ./plugbeacon-setup --force      # rebuild/reinstall beacon-send
+#   ./plugbeacon-setup --skip-caps  # report capabilities; do not set them
+#   ./plugbeacon-setup --run        # launch the GUI if everything is ready
+#
+# The script never transmits a radio frame.  It only inspects the system,
+# installs missing OS packages and optional mesh Python packages if you agree,
+# and builds/installs the privileged beacon-send helper with file capabilities.
+# Mesh bulbs are optional.  On Debian/Ubuntu they use the distribution's
+# python3-bleak packages and no virtual environment; other systems fall back
+# to a project .venv with the packages in requirements-mesh.txt.
+
+set -u
+
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 1
+cd "$HERE" || exit 1
+
+CHECK_ONLY=0
+ASSUME_YES=0
+FORCE=0
+SKIP_CAPS=0
+RUN_GUI=0
+MESH_SETUP=0
+MESH_DECISION=""
+MESH_PY=""
+
+usage() {
+    sed -n '3,18p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+for arg in "$@"; do
+    case "$arg" in
+        --check|--check-only) CHECK_ONLY=1 ;;
+        -y|--yes) ASSUME_YES=1 ;;
+        --mesh|--with-mesh) MESH_DECISION=yes ;;
+        --no-mesh) MESH_DECISION=no ;;
+        --force) FORCE=1 ;;
+        --skip-caps) SKIP_CAPS=1 ;;
+        --run) RUN_GUI=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *)
+            printf 'unknown option: %s\n\n' "$arg" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+case "$(uname -s)" in
+    Linux) ;;
+    *)
+        printf 'This setup script is for Linux only.\n' >&2
+        printf 'On Windows, use requirements-windows.txt and the README steps.\n' >&2
+        exit 1
+        ;;
+esac
+
+FAILS=0
+WARNS=0
+MISSING=()
+
+section() { printf '\n%s\n' "$*"; }
+ok()      { printf '  [ OK ] %s\n' "$*"; }
+warn()    { printf '  [WARN] %s\n' "$*"; WARNS=$((WARNS + 1)); }
+fail()    { printf '  [FAIL] %s\n' "$*"; FAILS=$((FAILS + 1)); }
+note()    { printf '  [INFO] %s\n' "$*"; }
+
+is_root() { [ "$(id -u)" -eq 0 ]; }
+have()    { command -v "$1" >/dev/null 2>&1; }
+
+run_privileged() {
+    if is_root; then
+        "$@"
+    elif have sudo; then
+        sudo "$@"
+    else
+        return 127
+    fi
+}
+
+SUDO_READY=0
+ensure_sudo() {
+    [ "$SUDO_READY" -eq 1 ] && return 0
+    if is_root; then
+        SUDO_READY=1
+        return 0
+    fi
+    have sudo || return 1
+    sudo -v || return 1
+    SUDO_READY=1
+    return 0
+}
+
+confirm() {
+    local prompt="$1" answer
+    if [ "$ASSUME_YES" -eq 1 ]; then
+        return 0
+    fi
+    if [ ! -t 0 ]; then
+        return 1
+    fi
+    printf '%s [y/N] ' "$prompt"
+    read -r answer || return 1
+    case "$answer" in
+        y|Y|yes|YES|Yes) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# --------------------------------------------------------- mesh bulb support
+mesh_python() {
+    local candidate path
+    for candidate in python3 python3.14 python3.13 python3.12; do
+        path=$(command -v "$candidate" 2>/dev/null || true)
+        [ -n "$path" ] || continue
+        if "$path" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)' \
+                >/dev/null 2>&1; then
+            printf '%s\n' "$path"
+            return 0
+        fi
+    done
+    return 1
+}
+
+mesh_ready() {
+    local python="$1"
+    [ -n "$python" ] || return 1
+    "$python" -c 'import bleak, cryptography' >/dev/null 2>&1
+}
+
+mesh_retry_ready() {
+    local python="$1"
+    [ -n "$python" ] || return 1
+    "$python" -c 'import bleak_retry_connector' >/dev/null 2>&1
+}
+
+mesh_is_default_python() {
+    [ -n "${MESH_PY:-}" ] || return 1
+    [ "$(readlink -f "$MESH_PY")" = \
+      "$(readlink -f "$(command -v python3)")" ]
+}
+
+venv_has_system_site() {
+    local cfg="$HERE/.venv/pyvenv.cfg"
+    [ -f "$cfg" ] || return 1
+    grep -Eqi '^[[:space:]]*include-system-site-packages[[:space:]]*=[[:space:]]*true([[:space:]]|$)' "$cfg"
+}
+
+choose_mesh() {
+    section "Optional features"
+    case "$MESH_DECISION" in
+        yes) MESH_SETUP=1 ;;
+        no)
+            MESH_SETUP=0
+            note "Mesh bulbs: skipped (--no-mesh)."
+            return 0
+            ;;
+        *)
+            if [ "$CHECK_ONLY" -eq 1 ]; then
+                note "Mesh bulbs: optional; re-run without --check to set them up."
+                return 0
+            fi
+            if [ "$ASSUME_YES" -eq 1 ]; then
+                MESH_SETUP=0
+                note "Mesh bulbs: skipped in --yes mode; add --mesh to include them."
+                return 0
+            fi
+            if confirm "Do you want to manage Bluetooth Mesh bulbs (for example LEDVANCE/Sylvania) with PlugBeacon?"; then
+                MESH_SETUP=1
+            else
+                MESH_SETUP=0
+                note "Mesh bulbs: skipped. Re-run with --mesh to add support later."
+                return 0
+            fi
+            ;;
+    esac
+
+    if [ "$MESH_SETUP" -eq 1 ]; then
+        MESH_PY=$(mesh_python || true)
+        if [ -n "$MESH_PY" ]; then
+            if mesh_ready "$MESH_PY"; then
+                note "Mesh support will use the packages already available to $MESH_PY."
+            else
+                note "Mesh support will use $MESH_PY ($("$MESH_PY" -V 2>&1)); setup tries distribution packages first, then a project .venv."
+            fi
+        else
+            warn "Mesh bulbs need Python 3.12 or newer; install it, then re-run with --mesh."
+        fi
+    fi
+}
+
+check_mesh() {
+    section "Bluetooth Mesh bulbs (optional)"
+    local system venv_python="$HERE/.venv/bin/python"
+    system=$(mesh_python || true)
+
+    if [ -n "$system" ] && mesh_ready "$system"; then
+        ok "mesh support is ready without a virtual environment ($system)"
+        if ! mesh_retry_ready "$system"; then
+            note "bleak-retry-connector is optional and not installed"
+        fi
+        if [ -x "$venv_python" ] && ! mesh_ready "$venv_python"; then
+            note "an older .venv is present; the service launcher will use $system"
+        fi
+    elif [ -x "$venv_python" ] &&
+         "$venv_python" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)' \
+             >/dev/null 2>&1 &&
+         mesh_ready "$venv_python"; then
+        ok "mesh support is ready in $HERE/.venv"
+        if ! venv_has_system_site; then
+            warn ".venv does not include system site packages (Tkinter/D-Bus)"
+            note "Recreate it with: python3 -m venv --system-site-packages .venv"
+        fi
+        if ! mesh_retry_ready "$venv_python"; then
+            note "bleak-retry-connector is optional and not installed"
+        fi
+    elif [ "$MESH_SETUP" -eq 1 ]; then
+        fail "mesh support was requested but is not ready"
+        if [ "$CHECK_ONLY" -eq 1 ]; then
+            note "Re-run ./plugbeacon-setup --mesh to install the distribution packages or create the .venv."
+        else
+            note "Check the mesh errors above, then re-run ./plugbeacon-setup --mesh."
+        fi
+    elif [ "$MESH_DECISION" = no ]; then
+        note "Mesh support is not installed (optional)."
+    else
+        note "optional Bluetooth Mesh support is not installed"
+        note "Run ./plugbeacon-setup --mesh to enable it later."
+    fi
+}
+
+setup_mesh_env() {
+    section "Bluetooth Mesh bulbs"
+    local python venv="$HERE/.venv" backup reason=""
+    if ! python=$(mesh_python); then
+        fail "mesh bulbs need Python 3.12 or newer"
+        note "Install a newer Python (or use a distribution that ships 3.12+), then re-run."
+        return 1
+    fi
+    ok "Python for mesh: $python ($("$python" -V 2>&1))"
+
+    # Debian/Ubuntu and some other distributions ship the mesh stack in
+    # python3-bleak.  Prefer that: it uses the system Python, the system
+    # cryptography package and no duplicate virtual environment.
+    if mesh_ready "$python"; then
+        ok "mesh dependencies are available to $python"
+        if ! mesh_retry_ready "$python"; then
+            note "bleak-retry-connector is optional and not installed; reconnects still work."
+        fi
+        note "No virtual environment is needed."
+        if [ -x "$venv/bin/python" ]; then
+            if mesh_ready "$venv/bin/python" && venv_has_system_site; then
+                note "The existing .venv also works; it is optional and can be removed."
+            else
+                note "The existing .venv is no longer needed; the service launcher will use $python."
+                note "Stop any running service, then remove it with: rm -rf $venv"
+            fi
+        fi
+        return 0
+    fi
+
+    note "system Python does not have the mesh packages; using a project .venv"
+
+    if [ -e "$venv" ] && [ ! -x "$venv/bin/python" ]; then
+        fail "$venv exists but is not a Python virtual environment"
+        return 1
+    fi
+
+    if [ -x "$venv/bin/python" ]; then
+        if ! venv_has_system_site; then
+            reason="it does not include system site packages (Tkinter/D-Bus)"
+        elif ! "$venv/bin/python" -c \
+                'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)' \
+                >/dev/null 2>&1; then
+            reason="it was created with Python older than 3.12"
+        fi
+        if [ -n "$reason" ]; then
+            warn "the existing .venv is not suitable for mesh: $reason"
+            if ! confirm "Move the old .venv aside and create a compatible one?"; then
+                fail "mesh setup skipped; the existing .venv was left unchanged"
+                note "Move it manually, then re-run: mv .venv .venv.old"
+                return 1
+            fi
+            backup="$venv.backup.$(date +%Y%m%d-%H%M%S)"
+            if ! mv "$venv" "$backup"; then
+                fail "could not move $venv to $backup"
+                return 1
+            fi
+            note "old environment moved to $backup"
+        fi
+    fi
+
+    if [ ! -x "$venv/bin/python" ]; then
+        note "creating $venv (with system Tkinter/D-Bus)"
+        if ! "$python" -m venv --system-site-packages "$venv"; then
+            # A failed venv bootstrap can leave a partial directory behind;
+            # remove it so the service never auto-selects a broken .venv.
+            rm -rf "$venv"
+            fail "could not create $venv"
+            note "Install the venv package for $python and re-run."
+            return 1
+        fi
+        ok "created $venv"
+    fi
+
+    if ! "$venv/bin/python" -c 'import tkinter, dbus' >/dev/null 2>&1; then
+        warn "the .venv cannot import system tkinter/dbus"
+        note "Use a Python whose system site packages provide python3-tk and python3-dbus."
+    fi
+
+    if ! "$venv/bin/python" -m pip --version >/dev/null 2>&1; then
+        note "bootstrapping pip in .venv"
+        if ! "$venv/bin/python" -m ensurepip --upgrade >/dev/null 2>&1; then
+            fail "pip is missing from $venv"
+            note "Install the venv/pip package for $python and re-run."
+            return 1
+        fi
+    fi
+
+    if [ ! -f requirements-mesh.txt ]; then
+        fail "requirements-mesh.txt is missing"
+        return 1
+    fi
+
+    note "installing mesh dependencies from requirements-mesh.txt"
+    if ! "$venv/bin/python" -m pip install -r requirements-mesh.txt; then
+        fail "installing mesh dependencies failed"
+        note "Check your network, then run:"
+        note "  $venv/bin/python -m pip install -r requirements-mesh.txt"
+        return 1
+    fi
+
+    if mesh_ready "$venv/bin/python"; then
+        ok "mesh dependencies installed in $venv"
+        if ! mesh_retry_ready "$venv/bin/python"; then
+            note "bleak-retry-connector is optional and not importable; reconnects still work."
+        fi
+        note "The background service will use this .venv when the system packages are unavailable."
+        return 0
+    fi
+    fail "mesh dependencies are still not importable from $venv"
+    note "Run: $venv/bin/python -m pip install -r requirements-mesh.txt"
+    return 1
+}
+
+# ------------------------------------------------------------ distributions
+detect_pm() {
+    if have apt-get; then
+        PM=apt
+    elif have dnf; then
+        PM=dnf
+    elif have pacman; then
+        PM=pacman
+    elif have zypper; then
+        PM=zypper
+    elif have apk; then
+        PM=apk
+    else
+        PM=unknown
+    fi
+
+    case "$PM" in
+        apt)
+            PKG_TK=(python3-tk)
+            PKG_DBUS=(python3-dbus)
+            PKG_BLUEZ=(bluez)
+            PKG_CAP=(libcap2-bin)
+            PKG_CC=(build-essential)
+            PKG_TRAY=(python3-pystray)
+            PKG_VENV=(python3-venv)
+            PKG_MESH=(python3-bleak python3-bleak-retry-connector
+                      python3-cryptography)
+            ;;
+        dnf)
+            PKG_TK=(python3-tkinter)
+            PKG_DBUS=(python3-dbus)
+            PKG_BLUEZ=(bluez)
+            PKG_CAP=(libcap)
+            PKG_CC=(gcc)
+            PKG_TRAY=()
+            PKG_VENV=(python3-pip)
+            PKG_MESH=()
+            ;;
+        pacman)
+            PKG_TK=(tk)
+            PKG_DBUS=(python-dbus)
+            PKG_BLUEZ=(bluez bluez-utils)
+            PKG_CAP=(libcap)
+            PKG_CC=(gcc)
+            PKG_TRAY=()
+            PKG_VENV=(python-pip)
+            PKG_MESH=()
+            ;;
+        zypper)
+            PKG_TK=(python3-tk)
+            PKG_DBUS=(python3-dbus)
+            PKG_BLUEZ=(bluez)
+            PKG_CAP=(libcap-progs)
+            PKG_CC=(gcc)
+            PKG_TRAY=()
+            PKG_VENV=(python3-pip)
+            PKG_MESH=()
+            ;;
+        apk)
+            PKG_TK=(python3-tkinter)
+            PKG_DBUS=(py3-dbus)
+            PKG_BLUEZ=(bluez)
+            PKG_CAP=(libcap)
+            PKG_CC=(build-base)
+            PKG_TRAY=()
+            PKG_VENV=(py3-pip)
+            PKG_MESH=()
+            ;;
+        *)
+            PKG_TK=()
+            PKG_DBUS=()
+            PKG_BLUEZ=()
+            PKG_CAP=()
+            PKG_CC=()
+            PKG_TRAY=()
+            PKG_VENV=()
+            PKG_MESH=()
+            ;;
+    esac
+}
+
+add_missing() {
+    local item existing found
+    for item in "$@"; do
+        [ -n "$item" ] || continue
+        found=0
+        for existing in ${MISSING[@]+"${MISSING[@]}"}; do
+            if [ "$existing" = "$item" ]; then
+                found=1
+                break
+            fi
+        done
+        if [ "$found" -eq 0 ]; then
+            MISSING+=("$item")
+        fi
+    done
+}
+
+collect_missing() {
+    if ! python3 -c 'import tkinter' >/dev/null 2>&1; then
+        [ ${#PKG_TK[@]} -eq 0 ] || add_missing "${PKG_TK[@]}"
+    fi
+    if ! python3 -c 'import dbus' >/dev/null 2>&1; then
+        [ ${#PKG_DBUS[@]} -eq 0 ] || add_missing "${PKG_DBUS[@]}"
+    fi
+    if ! have bluetoothctl; then
+        [ ${#PKG_BLUEZ[@]} -eq 0 ] || add_missing "${PKG_BLUEZ[@]}"
+    fi
+    if ! have cc && ! have gcc; then
+        [ ${#PKG_CC[@]} -eq 0 ] || add_missing "${PKG_CC[@]}"
+    fi
+    if ! have setcap || ! have getcap; then
+        [ ${#PKG_CAP[@]} -eq 0 ] || add_missing "${PKG_CAP[@]}"
+    fi
+    if ! python3 -c 'import pystray' >/dev/null 2>&1; then
+        [ ${#PKG_TRAY[@]} -eq 0 ] || add_missing "${PKG_TRAY[@]}"
+    fi
+    if [ "$MESH_SETUP" -eq 1 ] && [ -n "$MESH_PY" ] && ! mesh_ready "$MESH_PY"; then
+        if [ ${#PKG_MESH[@]} -gt 0 ] && mesh_is_default_python; then
+            add_missing "${PKG_MESH[@]}"
+        elif ! "$MESH_PY" -c 'import venv, ensurepip' >/dev/null 2>&1; then
+            [ ${#PKG_VENV[@]} -eq 0 ] || add_missing "${PKG_VENV[@]}"
+        fi
+    fi
+}
+
+install_packages() {
+    local packages=("$@")
+    [ ${#packages[@]} -eq 0 ] && return 0
+    note "installing: ${packages[*]}"
+    case "$PM" in
+        apt)
+            run_privileged apt-get update || return 1
+            run_privileged env DEBIAN_FRONTEND=noninteractive \
+                apt-get install -y "${packages[@]}"
+            ;;
+        dnf)
+            run_privileged dnf install -y "${packages[@]}"
+            ;;
+        pacman)
+            run_privileged pacman -S --needed --noconfirm "${packages[@]}"
+            ;;
+        zypper)
+            run_privileged zypper --non-interactive install "${packages[@]}"
+            ;;
+        apk)
+            run_privileged apk add "${packages[@]}"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+# ------------------------------------------------------------------- checks
+check_python() {
+    section "Python"
+    local version venv
+    version=$(python3 -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])')
+    if python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)'; then
+        ok "python3 $version"
+    else
+        warn "python3 $version; 3.9+ is recommended for zoneinfo/DST support"
+    fi
+    venv=$(python3 -c 'import sys; print(1 if sys.prefix != sys.base_prefix else 0)')
+    if [ "$venv" -eq 1 ]; then
+        warn "python3 is a virtualenv; Tkinter must come from --system-site-packages"
+    fi
+}
+
+check_modules() {
+    section "Python modules"
+    if python3 -c 'import tkinter' >/dev/null 2>&1; then
+        ok "tkinter"
+    else
+        fail "tkinter is missing (install ${PKG_TK[*]:-the Tk package})"
+    fi
+    if python3 -c 'import dbus' >/dev/null 2>&1; then
+        ok "dbus (python3-dbus)"
+    else
+        fail "dbus is missing (install ${PKG_DBUS[*]:-python3-dbus})"
+    fi
+    if python3 -c 'import pystray' >/dev/null 2>&1 &&
+       python3 -c 'import PIL' >/dev/null 2>&1; then
+        ok "tray icon (pystray + Pillow)"
+    else
+        warn "tray icon disabled (install ${PKG_TRAY[*]:-pystray and Pillow})"
+        note "The GUI still works; use Service… to start/stop the service."
+    fi
+}
+
+check_tools() {
+    section "Build tools"
+    if have cc || have gcc; then
+        ok "C compiler: $(command -v cc || command -v gcc)"
+    else
+        fail "no C compiler (install ${PKG_CC[*]:-gcc})"
+    fi
+    if have setcap && have getcap; then
+        ok "setcap/getcap"
+    else
+        fail "setcap/getcap missing (install ${PKG_CAP[*]:-libcap})"
+    fi
+}
+
+check_bluetooth() {
+    section "Bluetooth"
+
+    local active=0 powered=0 list show
+    if have systemctl; then
+        systemctl is-active --quiet bluetooth 2>/dev/null && active=1
+    elif pgrep -x bluetoothd >/dev/null 2>&1; then
+        active=1
+    fi
+
+    if [ "$active" -eq 0 ] && [ "$CHECK_ONLY" -eq 0 ]; then
+        if confirm "Enable and start the Bluetooth service?"; then
+            if have systemctl && ensure_sudo; then
+                run_privileged systemctl enable --now bluetooth && active=1
+            fi
+        fi
+    fi
+    if [ "$active" -eq 1 ]; then
+        ok "Bluetooth service is running"
+    else
+        fail "Bluetooth service is not running"
+        note "Start it with: sudo systemctl enable --now bluetooth"
+    fi
+
+    if ! have bluetoothctl; then
+        fail "bluetoothctl not found (install ${PKG_BLUEZ[*]:-bluez})"
+        return
+    fi
+
+    list=$(timeout 8 bluetoothctl list 2>/dev/null || true)
+    if [ -z "$list" ]; then
+        fail "no Bluetooth adapter found"
+        note "Plug in a BLE adapter, or use a Linux radio bridge from another machine."
+        return
+    fi
+    ok "adapter: $(printf '%s\n' "$list" | head -n 1)"
+
+    show=$(timeout 8 bluetoothctl show 2>/dev/null || true)
+    if printf '%s\n' "$show" | grep -qi '^[[:space:]]*Powered: yes'; then
+        powered=1
+    fi
+    if [ "$powered" -eq 0 ] && [ "$CHECK_ONLY" -eq 0 ]; then
+        if confirm "Power on the Bluetooth adapter now?"; then
+            if timeout 8 bluetoothctl power on >/dev/null 2>&1; then
+                powered=1
+            elif ensure_sudo &&
+                 run_privileged timeout 8 bluetoothctl power on >/dev/null 2>&1; then
+                powered=1
+            fi
+        fi
+    fi
+    if [ "$powered" -eq 1 ]; then
+        ok "adapter is powered"
+    else
+        warn "adapter is not powered"
+        note "Run: bluetoothctl power on   (or: sudo rfkill unblock bluetooth)"
+    fi
+
+    if have rfkill && rfkill list bluetooth 2>/dev/null | grep -q 'Soft blocked: yes'; then
+        warn "Bluetooth is soft-blocked (run: sudo rfkill unblock bluetooth)"
+    fi
+}
+
+check_dbus_access() {
+    section "BlueZ D-Bus access"
+    if ! python3 -c 'import dbus' >/dev/null 2>&1; then
+        fail "python3-dbus is not installed"
+        return
+    fi
+    local output status
+    output=$(timeout 8 python3 - <<'PY' 2>&1
+import dbus
+bus = dbus.SystemBus()
+om = dbus.Interface(bus.get_object("org.bluez", "/"),
+                    "org.freedesktop.DBus.ObjectManager")
+objects = om.GetManagedObjects()
+adapters = [path for path, interfaces in objects.items()
+            if "org.bluez.Adapter1" in interfaces]
+print(", ".join(adapters) if adapters else "(no adapters)")
+PY
+)
+    status=$?
+    if [ "$status" -eq 0 ]; then
+        ok "system D-Bus reaches org.bluez; adapters: $output"
+    else
+        fail "cannot query BlueZ over D-Bus: $output"
+        note "Check that bluetoothd is running and this user may use the system bus."
+    fi
+}
+
+check_display() {
+    section "Display"
+    if [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
+        ok "display available (${DISPLAY:-${WAYLAND_DISPLAY:-unknown}})"
+    else
+        warn "no DISPLAY/WAYLAND_DISPLAY; the GUI needs a desktop session or X forwarding"
+        note "The service and plugbeacon-ctl still work headlessly."
+    fi
+}
+
+# ---------------------------------------------------------- beacon-send helper
+caps_ok() {
+    local path="$1" caps
+    [ -n "$path" ] && [ -f "$path" ] || return 1
+    caps=$(getcap "$path" 2>/dev/null || true)
+    case "$caps" in
+        *cap_net_raw*cap_net_admin*|*cap_net_admin*cap_net_raw*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+check_nosuid() {
+    local path="$1" opts
+    have findmnt || return 0
+    opts=$(findmnt -no OPTIONS -T "$path" 2>/dev/null || true)
+    case ",$opts," in
+        *,nosuid,*)
+            warn "$path is on a nosuid filesystem; file capabilities are ignored there"
+            ;;
+    esac
+}
+
+resolve_helper() {
+    if [ -n "${BEACON_SEND:-}" ]; then
+        printf '%s\n' "$BEACON_SEND"
+        return
+    fi
+    python3 -c 'from plugbeacon import radio; print(radio.helper_path() or "")' \
+        2>/dev/null || true
+}
+
+prepare_helper() {
+    section "beacon-send helper"
+    local helper target=/usr/local/bin/beacon-send compiler tmp
+    helper=$(resolve_helper)
+
+    if [ -n "${BEACON_SEND:-}" ]; then
+        warn "BEACON_SEND is set to $BEACON_SEND and overrides the normal search"
+    fi
+
+    if [ -n "$helper" ] && [ "$FORCE" -eq 0 ]; then
+        if caps_ok "$helper"; then
+            ok "ready: $helper ($(getcap "$helper"))"
+            check_nosuid "$helper"
+            return 0
+        fi
+        if [ "$CHECK_ONLY" -eq 0 ] && [ "$SKIP_CAPS" -eq 0 ]; then
+            note "adding capabilities to existing helper: $helper"
+            if ensure_sudo &&
+               run_privileged setcap cap_net_raw,cap_net_admin+ep "$helper"; then
+                if caps_ok "$helper"; then
+                    ok "capabilities applied: $helper"
+                    check_nosuid "$helper"
+                    return 0
+                fi
+                warn "setcap succeeded but capabilities are not active (nosuid?)"
+            fi
+        fi
+    fi
+
+    if [ "$CHECK_ONLY" -eq 1 ]; then
+        if ! have getcap; then
+            fail "cannot verify capabilities (getcap is missing)"
+        elif [ -n "$helper" ]; then
+            fail "helper lacks cap_net_raw+cap_net_admin: $helper"
+        else
+            fail "beacon-send helper not found"
+        fi
+        note "Run this script without --check to build and install it."
+        return 1
+    fi
+
+    if [ ! -f native/beacon-send.c ]; then
+        fail "native/beacon-send.c is missing"
+        return 1
+    fi
+    compiler=$(command -v cc || command -v gcc || true)
+    if [ -z "$compiler" ]; then
+        fail "no C compiler"
+        return 1
+    fi
+
+    tmp=$(mktemp -d) || {
+        fail "cannot create a build directory"
+        return 1
+    }
+    if ! "$compiler" -O2 -Wall -Wextra -o "$tmp/beacon-send" native/beacon-send.c; then
+        fail "compilation failed"
+        rm -rf "$tmp"
+        return 1
+    fi
+    ok "compiled beacon-send"
+
+    if ! ensure_sudo; then
+        local fallback="$HERE/native/beacon-send"
+        fail "sudo is required to install to $target and set capabilities"
+        if cp "$tmp/beacon-send" "$fallback" 2>/dev/null; then
+            chmod 0755 "$fallback" 2>/dev/null || true
+            note "A compiled helper was kept at: $fallback"
+            note "Finish manually with:"
+            note "  sudo install -o root -g root -m 0755 $fallback $target"
+            note "  sudo setcap cap_net_raw,cap_net_admin+ep $target"
+            note "Or, instead of installing, run:"
+            note "  sudo setcap cap_net_raw,cap_net_admin+ep $fallback"
+            note "  export BEACON_SEND=$fallback"
+            note "If $target exists without capabilities, remove it first."
+        else
+            note "Build and install manually:"
+            note "  cc -O2 -Wall -Wextra -o native/beacon-send native/beacon-send.c"
+            note "  sudo install -o root -g root -m 0755 native/beacon-send $target"
+            note "  sudo setcap cap_net_raw,cap_net_admin+ep $target"
+        fi
+        rm -rf "$tmp"
+        return 1
+    fi
+    if ! run_privileged install -o root -g root -m 0755 \
+            "$tmp/beacon-send" "$target"; then
+        fail "could not install $target"
+        rm -rf "$tmp"
+        return 1
+    fi
+    rm -rf "$tmp"
+    ok "installed $target"
+
+    if [ "$SKIP_CAPS" -eq 1 ]; then
+        warn "--skip-caps: capabilities were not applied"
+        return 1
+    fi
+    if ! run_privileged setcap cap_net_raw,cap_net_admin+ep "$target"; then
+        fail "setcap failed on $target"
+        return 1
+    fi
+    if caps_ok "$target"; then
+        ok "capabilities applied: $(getcap "$target")"
+        check_nosuid "$target"
+    else
+        fail "capabilities are not active on $target (nosuid or unsupported filesystem?)"
+        note "Install the helper on a filesystem that supports file capabilities."
+        return 1
+    fi
+
+    helper=$(resolve_helper)
+    if [ -n "$helper" ]; then
+        ok "resolved helper: $helper"
+    else
+        warn "helper is not on PATH; set BEACON_SEND=$target"
+    fi
+    return 0
+}
+
+summary() {
+    section "Summary"
+    if [ "$FAILS" -eq 0 ]; then
+        printf '  Ready to run (%d warning(s)).\n' "$WARNS"
+    else
+        printf '  %d failure(s), %d warning(s).\n' "$FAILS" "$WARNS"
+        printf '  Fix the [FAIL] items above, then re-run this script.\n'
+    fi
+}
+
+# ---------------------------------------------------------------- main
+printf 'PlugBeacon Linux setup — %s\n' "$HERE"
+
+if ! have python3; then
+    section "Python"
+    fail "python3 not found"
+    note "Install Python 3.9+ and re-run this script."
+    summary
+    exit 1
+fi
+
+detect_pm
+if [ "$PM" = unknown ]; then
+    warn "unknown package manager; install missing packages manually"
+fi
+
+choose_mesh
+
+collect_missing
+if [ ${#MISSING[@]} -gt 0 ]; then
+    section "Packages"
+    note "missing: ${MISSING[*]}"
+    if [ "$CHECK_ONLY" -eq 1 ]; then
+        note "re-run without --check to install them"
+    elif [ "$PM" = unknown ]; then
+        note "cannot install automatically; install: ${MISSING[*]}"
+    elif confirm "Install these packages with $PM?"; then
+        if ! ensure_sudo; then
+            fail "sudo is required to install packages"
+        elif install_packages "${MISSING[@]}"; then
+            hash -r
+            ok "packages installed"
+        else
+            fail "package installation failed"
+        fi
+    else
+        warn "package installation skipped"
+    fi
+fi
+
+check_python
+check_modules
+check_tools
+check_bluetooth
+check_dbus_access
+check_display
+if [ "$MESH_SETUP" -eq 1 ] && [ "$CHECK_ONLY" -eq 0 ]; then
+    setup_mesh_env
+else
+    check_mesh
+fi
+prepare_helper
+
+summary
+if [ "$FAILS" -gt 0 ]; then
+    exit 1
+fi
+
+if [ "$RUN_GUI" -eq 1 ]; then
+    exec "$HERE/plugbeacon-gui"
+fi
+
+printf '\nReady.  Start the GUI with:\n  %s/plugbeacon-gui\n' "$HERE"

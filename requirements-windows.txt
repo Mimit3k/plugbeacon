@@ -1,0 +1,29 @@
+# Windows dependencies for the standalone raw-HCI USB dongle backend.
+# Install with:  pip install -r requirements-windows.txt
+#
+# Windows cannot broadcast Tuya Beacon frames through its own Bluetooth stack
+# (WinRT reserves AD types 0x07 and 0x09), so the standalone option drives a
+# dedicated USB Bluetooth dongle directly through WinUSB/libusb.  See the
+# "Windows (standalone)" section of README.md.
+#
+# pyusb talks to libusb, and libusb-package supplies a bundled libusb DLL so
+# Windows does not need a separate libusb install.
+pyusb>=1.2
+libusb-package>=1.0
+
+# Windows has no IANA time-zone database by default.  ``zoneinfo`` uses this
+# package so schedules follow daylight-saving changes correctly instead of
+# falling back to a fixed UTC offset.
+tzdata>=2024.1
+
+# Optional system-tray icon for the GUI.  It uses the standard Windows
+# notification area; no extra system packages or drivers are needed.
+pystray>=0.19
+Pillow>=9
+
+# Tkinter is included with the official python.org Windows installer and is
+# not a pip package.
+#
+# The WinRT packages are only needed for the scan-only fallback (no dongle
+# and no bridge).  They live in requirements-windows-winrt.txt so this
+# standalone install is never blocked by them.

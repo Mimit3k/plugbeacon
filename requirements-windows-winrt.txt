@@ -1,0 +1,13 @@
+# Optional Windows dependencies for the WinRT scan-only fallback.
+#
+# Only needed if you have neither a WinUSB raw-HCI dongle nor a Linux radio
+# bridge.  This backend can scan/list plugs but cannot send On/Off or Pair.
+# See the "Scan-only fallback" section of README.md.
+#
+# Install with:
+#   pip install -r requirements-windows-winrt.txt
+winrt-runtime>=2.0
+winrt-Windows.Foundation>=2.0
+winrt-Windows.Devices.Bluetooth>=2.0
+winrt-Windows.Devices.Bluetooth.Advertisement>=2.0
+winrt-Windows.Storage.Streams>=2.0

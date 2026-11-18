@@ -1,0 +1,9 @@
+#!/bin/sh
+# Run the Linux radio bridge for the PlugBeacon GUI.
+#
+#   ./plugbeacon-bridge                       # localhost:8765
+#   ./plugbeacon-bridge --host 0.0.0.0 --token SECRET
+set -e
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+cd "$HERE"
+exec python3 -m plugbeacon.bridge "$@"

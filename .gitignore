@@ -1,0 +1,41 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+*.egg-info/
+
+# Virtual environments and build output
+.venv/
+.venv.backup.*
+venv/
+build/
+dist/
+native/beacon-send
+
+# User data and secrets — never commit these
+devices.json
+devices.json.lock
+schedules.json
+radio.json
+service.json
+tray.lock
+*.key
+*.pending
+*.log
+.migrated-from-globeplug
+tuya-capture.jsonl
+
+# Editors and desktop clutter
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Mesh state, backups and bulbs — never commit keys
+mesh.json
+mesh.json.lock
+mesh.json.running
+mesh.json.importing
+plugbeacon-mesh-backup.json
+plugbeacon-bulb-*.json
