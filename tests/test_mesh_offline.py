@@ -285,6 +285,50 @@ class MeshApplyTests(unittest.TestCase):
         self.assertEqual(self.calls, [
             (0x0002, "power", True), (0x0002, "power", False)])
 
+    def test_multi_step_applies_every_step_to_every_bulb(self) -> None:
+        steps = [
+            {"action": "level", "value": 30},
+            {"action": "temperature", "value": 2700},
+            {"action": "colour", "value": "#123456"},
+        ]
+        result = self.session.apply_steps(["*"], steps)
+        self.assertEqual(result["applied"], 2)
+        self.assertEqual(result["failed"], 0)
+        self.assertEqual(self.calls, [
+            (0x0002, "level", 30),
+            (0x0002, "temperature", 2700),
+            (0x0002, "colour", "#123456"),
+            (0x0003, "level", 30),
+            (0x0003, "temperature", 2700),
+            (0x0003, "colour", "#123456"),
+        ])
+
+    def test_multi_step_keeps_a_failed_bulb_out_of_the_rest(self) -> None:
+        self.fail_for.add(0x0003)
+        result = self.session.apply(["*"], "multi", [
+            {"action": "on", "value": None},
+            {"action": "level", "value": 45},
+        ])
+        self.assertEqual(result["applied"], 1)
+        self.assertEqual(result["failed"], 1)
+        self.assertEqual(self.calls, [
+            (0x0002, "power", True),
+            (0x0002, "level", 45),
+        ])
+
+    def test_multi_step_rejects_unknown_or_invalid_steps(self) -> None:
+        for steps in (
+                [{"action": "sparkle", "value": 1}],
+                [{"action": "level", "value": 101}],
+                [{"action": "temperature", "value": 999}],
+                [{"action": "colour", "value": "ff0000"}],
+                [],
+        ):
+            with self.subTest(steps=steps):
+                with self.assertRaises(MeshError):
+                    self.session.apply_steps(["0x0002"], steps)
+        self.assertEqual(self.calls, [])
+
     def test_unknown_bulb_is_reported_without_radio_work(self) -> None:
         with self.assertRaises(MeshError) as caught:
             self.session.apply(["0x0009"], "on")
@@ -329,7 +373,7 @@ class MeshApplyTests(unittest.TestCase):
 @unittest.skipUnless(HAVE_MESH, f"mesh stack not importable: "
                      f"{globals().get('MESH_IMPORT_ERROR')}")
 class MeshBrightnessPowerTests(unittest.TestCase):
-    """Brightness above 0 % must also turn the lamp on."""
+    """Changing brightness must not change the lamp's on/off state."""
 
     def _link(self, calls):
         from types import SimpleNamespace
@@ -366,14 +410,69 @@ class MeshBrightnessPowerTests(unittest.TestCase):
         self.assertEqual(payload[-2], 0)
         self.assertEqual(calls[1][1], 0)
 
-    def test_positive_level_turns_on_then_sets_brightness(self) -> None:
+    def test_positive_level_sets_brightness_without_turning_on(self) -> None:
         calls: list[tuple] = []
         import asyncio
         asyncio.run(self._link(calls).set_level(20))
         self.assertEqual([call[0] for call in calls],
-                         ["request", "level", "save"])
-        self.assertEqual(calls[0][1][-2], 1)
-        self.assertEqual(calls[1][1], 20)
+                         ["level", "save"])
+        self.assertEqual(calls[0][1], 20)
+
+    def test_temperature_change_does_not_send_onoff(self) -> None:
+        import asyncio
+        from types import SimpleNamespace
+        from plugbeacon.mesh import core as mesh_core
+
+        calls: list[tuple] = []
+        link = object.__new__(mesh_core.Link)
+        link.unicast = 0x0002
+        entry = {"last_level_pct": 40, "temperature": 2700}
+        link.state = SimpleNamespace(
+            device=lambda _unicast: entry,
+            save=lambda: calls.append(("save", entry.get("temperature"))),
+        )
+        link.has = lambda model: model == mesh_core.MODEL_LIGHT_CTL_SERVER
+
+        async def request(payload, opcode, **_kwargs):
+            calls.append(("request", payload))
+            return None
+
+        async def ensure_lightness_range():
+            return (0, 0xFFFF)
+
+        link.request = request
+        link.ensure_lightness_range = ensure_lightness_range
+        asyncio.run(link.set_temperature(3000))
+        self.assertEqual([call[0] for call in calls], ["request", "save"])
+        self.assertEqual(entry["temperature"], 3000)
+
+    def test_colour_change_does_not_send_onoff(self) -> None:
+        import asyncio
+        from types import SimpleNamespace
+        from plugbeacon.mesh import core as mesh_core
+
+        calls: list[tuple] = []
+        link = object.__new__(mesh_core.Link)
+        link.unicast = 0x0002
+        entry = {"last_level_pct": 40, "mode": "colour"}
+        link.state = SimpleNamespace(
+            device=lambda _unicast: entry,
+            save=lambda: calls.append(("save", entry.get("hue"))),
+        )
+        link.has = lambda model: model == mesh_core.MODEL_LIGHT_HSL_SERVER
+
+        async def request(payload, opcode, **_kwargs):
+            calls.append(("request", payload))
+            return SimpleNamespace(params=b"")
+
+        async def ensure_lightness_range():
+            return (0, 0xFFFF)
+
+        link.request = request
+        link.ensure_lightness_range = ensure_lightness_range
+        asyncio.run(link.set_colour_hs(120, 80))
+        self.assertEqual([call[0] for call in calls], ["request", "save"])
+        self.assertEqual((entry["hue"], entry["saturation"]), (120, 80))
 
 
 @unittest.skipUnless(HAVE_MESH, f"mesh stack not importable: "

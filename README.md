@@ -18,14 +18,18 @@ The GUI can:
   temperature, colour, and status;
 - use a Bluetooth adapter on Linux, a dedicated USB dongle on Windows
   (standalone), or a **Linux radio bridge**;
-- run weekly ON/OFF and brightness schedules in a background service, with
+- run weekly plug and bulb schedules in a background service, including
+  combined bulb brightness, colour temperature, and colour settings, with
   start/stop/restart controls in the GUI and a headless `plugbeacon-ctl`
   command;
 - optionally provision and control Bluetooth SIG Mesh bulbs from the
   **Bulb controls** panel, including weekly mesh schedules;
 - monitor and clear failed scheduled actions for both plugs and bulbs from
   **Schedules… → Pending retries…** (also available in **Bulb controls…**);
-  see [Bluetooth Mesh bulbs](#bluetooth-mesh-bulbs).
+  see [Bluetooth Mesh bulbs](#bluetooth-mesh-bulbs);
+- optionally serve a phone-friendly page from the background service for
+  plugs, bulbs, schedules, and retries; see
+  [Control plugs and bulbs from a phone](#control-plugs-and-bulbs-from-a-phone).
 
 ```
 ┌ PlugBeacon ────────────────────────────────────────────────────────────┐
@@ -172,9 +176,10 @@ shows the last command this app sent.
 - **Frames** (default 6) and **Hold** (default 0.4 s per frame) can be
   tuned for range/reliability. More frames and a longer hold improve the
   chance a plug receives the command.
-- Bulb on/off goes through the service, which owns the mesh link. Brightness
-  follows the same rule everywhere: a level above `0 %` turns the bulb on,
-  and `0 %` turns it off.
+- Bulb on/off goes through the service, which owns the mesh link. Brightness,
+  colour temperature, and colour are configuration changes: they update the
+  bulb without changing its on/off state. A brightness of `0 %` still turns
+  the bulb off.
 
 ### Renaming and forgetting
 
@@ -265,9 +270,10 @@ This release covers the whole local workflow:
 - change this computer's controller device address when several computers
   share the same bulbs.
 
-Brightness is also a power request: setting **any level above 0 %** turns
-the lamp on, and **0 %** turns it off. A scheduled “dim to 20 %” therefore
-also lights a bulb that was dark.
+Brightness, colour temperature, and colour can be changed while the lamp is
+off; the new setting is stored and used the next time it is switched on.
+Only the On/Off controls (or brightness `0 %`) change power, so a scheduled
+“dim to 20 %” no longer lights a bulb that was dark.
 
 The mesh keys live in `plugbeacon/mesh.json` (`0600` on Linux) and never
 leave the computer unless you export a backup. Provisioning, control, and
@@ -408,9 +414,9 @@ For example, to lower the bulbs to 20 % at 20:00 every day:
     --time 20:00 --days daily --target 0x0002
 ```
 
-Brightness above 0 % turns the bulb on, so the same rule also lights a bulb
-that was off. Schedules are stored in `schedules.json`; the service reloads
-the file automatically. A mesh run happens on a worker thread under the
+This changes the stored brightness without changing power, so add an `on`
+step if you also want the rule to light a bulb that was off. Schedules are
+stored in `schedules.json`; the service reloads the file automatically. A mesh run happens on a worker thread under the
 radio lock, so the one-second scheduler tick is never blocked. The proxy
 link is closed again when the run finishes; the next mesh operation
 reconnects lazily. Bulbs that do not answer (for example, a lamp that is
@@ -612,14 +618,14 @@ rounded square. The square changes colour with the service:
   automatically. A service started by systemd or `plugbeacon-ctl` keeps
   running, because PlugBeacon is only a client of that one.
 
-A primary click can only be seen by desktops that report it. On a desktop
-with a classic tray (X11 with an XEmbed tray, and Windows) the GTK status
-icon is used and one click opens the window. On AppIndicator hosts the
-panel normally opens the menu instead, so click **Show PlugBeacon**.
-Newer `libayatana-appindicator` versions report the click directly; on
-older ones the menu is the fallback. Set `PLUGBEACON_TRAY_BACKEND=gtk` or
-`PLUGBEACON_TRAY_BACKEND=appindicator` to force a backend, or leave it at
-the default `auto`.
+A primary click can only be seen by desktops that report it. Cinnamon uses
+the AppIndicator backend, so the panel normally opens the menu when the icon
+is clicked; choose **Show PlugBeacon** there. On a classic X11 tray without
+AppIndicator support (and on Windows) the GTK status icon is used and one
+click opens the window. Newer `libayatana-appindicator` versions report the
+click directly; on older ones the menu is the fallback. Set
+`PLUGBEACON_TRAY_BACKEND=gtk` or `PLUGBEACON_TRAY_BACKEND=appindicator` to
+force a backend, or leave it at the default `auto`.
 
 When the tray icon is active, closing the window with **X** hides it
 instead of quitting: the service and the tray icon keep running. Hiding the
@@ -662,11 +668,15 @@ XFCE, Cinnamon, and most other desktops show them directly. On Windows
 the icon may start in the notification-area overflow; drag it onto the
 taskbar to keep it visible.
 
-The backend is chosen automatically: a classic X11 tray gets the GTK
-status icon (one click opens the window), while AppIndicator/Wayland
-desktops use the normal pystray backend. Override it with
-`PLUGBEACON_TRAY_BACKEND=gtk`, `PLUGBEACON_TRAY_BACKEND=appindicator`, or
-`PLUGBEACON_TRAY_BACKEND=auto`.
+The backend is chosen automatically. Cinnamon uses the AppIndicator
+backend because its XEmbed systray applet can drop the right-click menu's
+pointer grab, so the menu sometimes closes as soon as the mouse button is
+released. A classic X11 tray without AppIndicator support (and Windows)
+uses the GTK status icon, where one click opens the window; other
+AppIndicator/Wayland desktops use the normal pystray backend. Override it
+with `PLUGBEACON_TRAY_BACKEND=gtk`, `PLUGBEACON_TRAY_BACKEND=appindicator`,
+or `PLUGBEACON_TRAY_BACKEND=auto`. The GUI log prints
+`Tray icon ready (<backend>)` so you can see which one is active.
 
 ### Edit schedules in the GUI
 
@@ -675,10 +685,12 @@ Click **Schedules…**. Each rule has:
 | Field | Meaning |
 | --- | --- |
 | Name | label shown in the GUI and log |
-| Action | ON or OFF |
+| Device type | Tuya plug or mesh bulb; bulb actions are available after choosing **Mesh bulb** |
+| Action | plugs: ON or OFF; bulbs: On or Off (deeper settings live under **Also set**) |
+| Also set | bulbs only: optionally add brightness, colour temperature, and/or colour to the same run |
 | Time | local wall-clock time, `HH:MM` (24-hour) |
 | Days | any combination of Monday–Sunday, or All / Weekdays / Weekends |
-| Targets | all saved plugs, or selected plugs |
+| Targets | all saved plugs/bulbs, or selected ones |
 | Frames / Hold | radio repeats and advertising time |
 | Grace | how late a missed run may still fire (default 30 min) |
 | Enabled | temporarily disable a rule without deleting it |
@@ -686,6 +698,18 @@ Click **Schedules…**. Each rule has:
 The dialogs write `schedules.json` atomically. The running service notices
 the file change within about a second and reloads it; **you do not need to
 restart the service** after adding or editing a rule.
+
+A bulb rule can set more than one thing in the same run. Choose **On** or
+**Off** under **Action**, then tick any combination of **Brightness**,
+**Colour temperature**, and **Colour** under **Also set**. The service applies
+the main action first, then the checked extras in that order, to each target
+bulb. For example, one evening rule can turn the bulb on, dim to 20 %, set a
+warm 2700 K, and then apply a colour — useful when you want a single schedule
+entry instead of several rules firing at the same minute. A failed bulb is
+retried with the whole combined action, not just its last step. Setting both
+colour temperature and colour is allowed; the later colour step wins the
+bulb's mode. Extras can also follow an **Off** action: they update the bulb's
+stored brightness, temperature, or colour without turning it back on.
 
 ### Schedule semantics
 
@@ -739,6 +763,72 @@ address.
 radio send when it is stopped. `--service` requires the service; `--local`
 always sends directly. Neither subscribes to discovery, so these commands do
 not turn the adapter's scanning on.
+
+### Control plugs and bulbs from a phone
+
+The background service can also serve a small web page for phones and
+tablets on the same network. It runs inside the service process, not as a
+second daemon, so it uses the same radio, device registry, schedules, and
+retry queue as the desktop app. The page is only available while that
+service runs; the GUI's local-radio mode does not open a listener.
+
+Open **Service…**, tick **Enable the phone/tablet page**, and save. The
+default port is `8780`, so the page is at `http://<computer-ip>:8780`.
+**Open page** launches it locally, and the dialog shows the address to type
+on the phone. Changing any of these web settings needs a service restart;
+the dialog offers to do that.
+
+A password is optional. **Require a password (recommended)** is ticked by
+default; any non-empty password is accepted, with no minimum length. If you
+turn it off and save, the page is served without a sign-in screen, so
+anyone who can reach that port on your LAN can control your devices. The
+dialog asks for confirmation before switching to open access and warns in
+its details line while it runs that way. To remove an existing password,
+open **Service…**, uncheck **Require a password**, and save; this also
+invalidates sessions signed in with the old password. Open access is
+intended only for a trusted home network — use a password whenever
+untrusted devices can join it.
+
+The page has three tabs:
+
+- **Devices** — plugs (on/off) and mesh bulbs. Bulbs support on/off,
+  brightness, colour temperature, RGB colour, and an explicit **Read
+  status** that opens the Bluetooth link and fetches the current values.
+  Otherwise the page shows the last known or persisted state; plugs have no
+  read-back, so their badge reflects the last command sent.
+- **Schedules** — create, edit, enable/disable, and delete the same weekly
+  rules as the desktop dialog. Bulb rules use the same simple **On**/**Off**
+  action, with brightness, colour temperature, and colour as optional **Also
+  set** checkboxes. Changes are written to `schedules.json` and the running
+  service picks them up immediately.
+- **Retries** — pending scheduled retries for plugs and bulbs, with the next
+  attempt time, attempt count, and last error; cancel one entry or the whole
+  queue. The queue is in memory and is empty after a service restart.
+
+The page refreshes every three seconds and pauses while the tab is hidden.
+An idle Bluetooth mesh link is released after about 45 seconds without bulb
+commands, so it does not block plug transmissions.
+
+The listener is off by default. Settings live in
+`~/.config/plugbeacon/web.json` (mode `0600`), which stores the port, an
+optional scrypt password hash, and a session secret; the password itself is
+never stored. Sessions last 30 days and are invalidated when the password
+changes or is removed. When no password hash is present the page is open
+and no sign-in is required. The existing JSON control socket stays on
+`127.0.0.1:8766`; only this page listens on the LAN.
+
+It is **plain HTTP**, not HTTPS. Use it only on a network you trust: anyone
+who can capture traffic can read the password and the session cookie, and
+without a password they need no credentials at all. Do not forward the port
+from your router. For access from outside the house, use a VPN or an SSH
+tunnel instead. Uncheck the box (or start the service with `--no-web`) when
+you do not need the page.
+
+On Windows, allow the Python or `plugbeacon-service` process through the
+firewall for the chosen port on private networks. On Linux, open the port
+in `ufw` or `firewalld` if you use a firewall. Some guest Wi-Fi networks
+enable client isolation, which blocks phone-to-computer connections; use
+the main network in that case.
 
 ### Supervise it with systemd (Linux)
 
@@ -1011,6 +1101,7 @@ Anyone who can talk to the bridge can control your plugs.
 | Device registry | `~/.config/plugbeacon/devices.json` | `%APPDATA%\PlugBeacon\devices.json` |
 | Schedules | `~/.config/plugbeacon/schedules.json` | `%APPDATA%\PlugBeacon\schedules.json` |
 | Service info + token | `~/.config/plugbeacon/service.json` | `%APPDATA%\PlugBeacon\service.json` |
+| Web page settings | `~/.config/plugbeacon/web.json` | `%APPDATA%\PlugBeacon\web.json` |
 | Service log | `~/.local/state/plugbeacon/service.log` | `%LOCALAPPDATA%\PlugBeacon\service.log` |
 | Legacy single key | `~/.local/state/plugbeacon/key` | — |
 | Old sequence state | `~/.local/state/plugbeacon/state.json` | — |
@@ -1188,6 +1279,15 @@ If no sequence is stored, the app derives one from the current time.
   If left-clicking the icon opens a menu instead of the window, try
   `PLUGBEACON_TRAY_BACKEND=gtk` (classic X11 tray) or use **Show
   PlugBeacon** in the menu on AppIndicator desktops.
+- **Cinnamon: the tray menu opens only intermittently.** Cinnamon exposes
+  both an XEmbed tray and an AppIndicator host. Its XEmbed forwarding sends
+  synthetic button events, which can make a `Gtk.StatusIcon` menu lose its
+  pointer grab and close immediately. PlugBeacon picks the AppIndicator
+  backend on Cinnamon automatically; check that the GUI log says
+  `Tray icon ready (_appindicator)` and that *System Settings → General →
+  Enable support for indicators* is on. To compare, force the other path
+  with `PLUGBEACON_TRAY_BACKEND=gtk` (the menu then uses the popup signal's
+  button and timestamp) or `PLUGBEACON_TRAY_BACKEND=appindicator`.
 - **Linux: “Tkinter is not available for this Python” /
   `ModuleNotFoundError: No module named 'tkinter'`.** The `python3`
   running the GUI has no Tk bindings. Install the OS package —

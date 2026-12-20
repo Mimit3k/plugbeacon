@@ -19,6 +19,11 @@ operations ``mesh_devices``, ``mesh_status``, ``mesh_control``,
 ``retry_cancel`` for the combined plug-and-bulb retry queue.
 A client may subscribe to ``advert`` messages by setting ``subscribe`` in
 its hello.
+
+An optional LAN web page (``plugbeacon.webui``) can run in this same process.
+It is disabled unless ``web.json`` enables it; a password is optional and
+open access is intended only for a trusted LAN.  See the README section
+"Control plugs and bulbs from a phone".
 """
 from __future__ import annotations
 
@@ -43,6 +48,7 @@ from plugbeacon.devices import (
     normalize_mac,
 )
 from plugbeacon.mesh_retry import RetryManager
+from plugbeacon import webui
 from plugbeacon.schedules import (
     ScheduleStore,
     default_schedule_path,
@@ -817,6 +823,18 @@ class Hub:
 
     @staticmethod
     def _mesh_action_text(action: str, value=None) -> str:
+        if action == "multi":
+            if not isinstance(value, (list, tuple)):
+                return "multiple bulb settings"
+            parts = []
+            for step in value:
+                if not isinstance(step, dict):
+                    continue
+                text = Hub._mesh_action_text(
+                    str(step.get("action") or ""), step.get("value"))
+                if text:
+                    parts.append(text)
+            return " + ".join(parts) or "multiple bulb settings"
         if action == "level":
             return f"{int(value)}%"
         if action == "temperature":
@@ -1004,9 +1022,9 @@ class Scheduler(threading.Thread):
 
         def work():
             try:
+                action, value = schedule.scheduled_action()
                 self.hub.mesh_apply_scheduled(
-                    schedule.targets, schedule.action, schedule.value,
-                    source=source)
+                    schedule.targets, action, value, source=source)
             except Exception as exc:
                 self.hub.last_error = str(exc)
                 self.hub.log(f"{source} failed: {exc}")
@@ -1226,6 +1244,8 @@ def main(argv=None) -> int:
     parser.add_argument("--exit-with-pid", type=int, default=0,
                         help="stop when this parent process exits "
                              "(used by the GUI/tray)")
+    parser.add_argument("--no-web", action="store_true",
+                        help="do not start the optional LAN web interface")
     args = parser.parse_args(argv)
 
     token = args.token or secrets.token_hex(16)
@@ -1287,10 +1307,29 @@ def main(argv=None) -> int:
         threading.Thread(
             target=_watch_process, args=(hub, args.exit_with_pid),
             name="plugbeacon-parent-watch", daemon=True).start()
+
+    web_server = None
+    if not args.no_web:
+        web_config = webui.load_config()
+        if web_config.get("enabled"):
+            try:
+                web_server = webui.WebServer(hub, web_config).start()
+                urls = web_server.urls()
+                address = (urls[0] if urls
+                           else f"port {web_server.port}")
+                hub.log(f"web interface ready at {address}")
+                if not web_config.get("password_hash"):
+                    hub.log("warning: the web interface has no password; "
+                            "anyone on the LAN can control devices")
+            except Exception as exc:
+                hub.log(f"web interface could not start: {exc}")
+
     hub.log(f"service ready on {args.host}:{args.port} (pid {os.getpid()})")
     try:
         server.serve_forever(poll_interval=0.25)
     finally:
+        if web_server is not None:
+            web_server.stop()
         hub.stop_all()
         server.server_close()
         clear_service_info(token=token)

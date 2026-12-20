@@ -3,7 +3,8 @@
 A schedule is a weekly wall-clock rule:
 
     on/off at HH:MM on selected weekdays, for all plugs or selected MACs;
-    on/off/brightness/temperature/colour for mesh bulbs.
+    on/off/brightness/temperature/colour for mesh bulbs, optionally combining
+    several bulb settings in one entry (for example brightness + colour).
 
 The service reloads the file whenever it changes, so the GUI and the headless
 CLI can edit schedules without talking to the daemon.
@@ -30,7 +31,7 @@ except ImportError:  # pragma: no cover - Python < 3.9
     ZoneInfo = None
 
 FORMAT = "plugbeacon-schedules"
-VERSION = 2
+VERSION = 3
 DAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 KINDS = ("plug", "mesh")
 MESH_ACTIONS = ("on", "off", "level", "temperature", "colour")
@@ -182,6 +183,7 @@ class Schedule:
     targets: list[str] = field(default_factory=lambda: ["*"])
     kind: str = "plug"
     value: object = None
+    steps: list[dict] = field(default_factory=list)
     enabled: bool = True
     repeats: int = 6
     hold: float = 0.4
@@ -197,12 +199,35 @@ class Schedule:
         if self.kind == "plug":
             if self.action not in ("on", "off"):
                 raise ValueError("action must be 'on' or 'off'")
+            if self.steps:
+                raise ValueError(
+                    "steps are only supported for mesh bulb schedules")
             self.value = None
+            self.steps = []
         else:
             if self.action not in MESH_ACTIONS:
                 raise ValueError(
                     "mesh action must be on, off, level, temperature, or colour")
-            self.value = _mesh_value(self.action, self.value)
+            supplied = [self._normalise_step(step)
+                        for step in (self.steps or [])]
+            if supplied and supplied[0]["action"] == self.action:
+                # A full step list was supplied: its first item is the
+                # primary action, and wins over the legacy value argument.
+                primary = supplied.pop(0)
+                self.action = primary["action"]
+                self.value = primary["value"]
+            else:
+                self.value = _mesh_value(self.action, self.value)
+                primary = {"action": self.action, "value": self.value}
+            merged = [primary]
+            for step in supplied:
+                for existing in merged:
+                    if existing["action"] == step["action"]:
+                        existing["value"] = step["value"]
+                        break
+                else:
+                    merged.append(step)
+            self.steps = merged
         hour, minute = _validate_time(self.at)
         self.at = f"{hour:02d}:{minute:02d}"
         self.days = sorted({int(day) for day in self.days})
@@ -227,20 +252,55 @@ class Schedule:
         self.enabled = bool(self.enabled)
         self.id = str(self.id or uuid.uuid4().hex[:12])
 
+    @staticmethod
+    def _normalise_step(step) -> dict:
+        """Validate one ``{action, value}`` bulb step."""
+        if isinstance(step, dict):
+            action = str(step.get("action") or "").strip().lower()
+            value = step.get("value")
+        elif isinstance(step, (list, tuple)) and len(step) == 2:
+            action = str(step[0] or "").strip().lower()
+            value = step[1]
+        else:
+            raise ValueError("steps must contain {action, value} objects")
+        if action not in MESH_ACTIONS:
+            raise ValueError(
+                "mesh action must be on, off, level, temperature, or colour")
+        return {"action": action, "value": _mesh_value(action, value)}
+
     @property
     def plug_value(self) -> int:
         """The Tuya DP value for a plug schedule."""
         return 1 if self.action == "on" else 0
 
+    def all_steps(self) -> list[dict]:
+        """Every bulb action in execution order (empty for plug schedules)."""
+        if self.kind != "mesh":
+            return []
+        return [dict(step) for step in self.steps]
+
+    def scheduled_action(self):
+        """Return the ``(action, value)`` pair a runner should execute."""
+        if self.kind == "mesh" and len(self.steps) > 1:
+            return "multi", self.all_steps()
+        return self.action, self.value
+
+    @staticmethod
+    def _step_text(step: dict) -> str:
+        action = str(step.get("action") or "")
+        value = step.get("value")
+        if action == "level":
+            return f"{int(value)}%"
+        if action == "temperature":
+            return f"{int(value)} K"
+        if action == "colour":
+            return str(value)
+        return action.upper()
+
     def describe_action(self) -> str:
         """A short label for tables and log lines."""
         if self.kind == "mesh":
-            if self.action == "level":
-                return f"{int(self.value)}%"
-            if self.action == "temperature":
-                return f"{int(self.value)} K"
-            if self.action == "colour":
-                return str(self.value)
+            return " + ".join(self._step_text(step) for step in self.steps)
         return self.action.upper()
 
     def value_text(self) -> str:
@@ -296,7 +356,7 @@ class Schedule:
         return None
 
     def to_json(self) -> dict:
-        return {
+        data = {
             "id": self.id,
             "name": self.name,
             "enabled": self.enabled,
@@ -310,6 +370,9 @@ class Schedule:
             "hold": self.hold,
             "grace_minutes": self.grace_minutes,
         }
+        if self.kind == "mesh" and len(self.steps) > 1:
+            data["steps"] = self.all_steps()
+        return data
 
     @classmethod
     def from_json(cls, data: dict) -> "Schedule":
@@ -319,6 +382,7 @@ class Schedule:
             kind=str(data.get("kind") or "plug"),
             action=str(data.get("action") or "on"),
             value=data.get("value"),
+            steps=data.get("steps") or [],
             at=str(data.get("time") or data.get("at") or "00:00"),
             days=list(data.get("days") or []),
             targets=list(data.get("targets") or ["*"]),

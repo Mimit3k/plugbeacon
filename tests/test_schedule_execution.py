@@ -74,6 +74,23 @@ class SchedulerDispatchTests(unittest.TestCase):
             (["0x0002"], "level", 20, "schedule “Evening dim”")])
         self.assertEqual(self.switch_calls, [])
 
+    def test_multi_step_mesh_schedule_is_dispatched(self) -> None:
+        steps = [
+            {"action": "level", "value": 20},
+            {"action": "temperature", "value": 2700},
+            {"action": "colour", "value": "#ff0000"},
+        ]
+        schedule = Schedule(
+            name="Combo", kind="mesh", action="level", value=20,
+            steps=steps, at="20:00", days=list(range(7)),
+            targets=["0x0002"])
+        self._due(schedule)
+        self.hub.scheduler._tick()
+        self.assertTrue(self.done.wait(2.0))
+        self.assertEqual(self.mesh_calls, [
+            (["0x0002"], "multi", steps, "schedule “Combo”")])
+        self.assertEqual(self.switch_calls, [])
+
     def test_mesh_run_releases_the_link_when_done(self) -> None:
         released = threading.Event()
         reasons = []

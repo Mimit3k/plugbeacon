@@ -15,11 +15,12 @@ import re
 import secrets
 import threading
 import time
+import webbrowser
 from datetime import datetime
 
 try:
     import tkinter as tk
-    from tkinter import filedialog, messagebox, simpledialog, ttk
+    from tkinter import colorchooser, filedialog, messagebox, simpledialog, ttk
 except ImportError as exc:  # pragma: no cover - depends on the host
     raise SystemExit(
         "Tkinter is not available for this Python.\n"
@@ -43,6 +44,7 @@ from plugbeacon import paths
 from plugbeacon import radio
 from plugbeacon import service_client
 from plugbeacon import tray as tray_module
+from plugbeacon import webui
 from plugbeacon.beacon import PAIR_KEY, crc, encode
 from plugbeacon.commands import send_switch, target_macs
 from plugbeacon.devices import (
@@ -732,8 +734,55 @@ class ServiceDialog(tk.Toplevel):
         ttk.Button(buttons, text="Close",
                    command=self._close).pack(side="right")
 
+        web = ttk.LabelFrame(
+            frame, text="Web control on the local network", padding=8)
+        web.grid(row=3, column=0, sticky="ew", pady=(12, 0))
+        web.columnconfigure(1, weight=1)
+        self.web_var = tk.BooleanVar(value=False)
+        self.web_port = tk.StringVar(value=str(webui.DEFAULT_PORT))
+        self.web_auth = tk.BooleanVar(value=True)
+        self.web_password = tk.StringVar()
+        self.web_note = tk.StringVar(value="")
+        self.web_check = ttk.Checkbutton(
+            web, text="Enable the phone/tablet page",
+            variable=self.web_var, command=self._web_toggle)
+        self.web_check.grid(row=0, column=0, columnspan=2, sticky="w")
+        ttk.Label(web, text="Port:").grid(
+            row=1, column=0, sticky="w", pady=(6, 0))
+        self.web_port_entry = ttk.Entry(
+            web, textvariable=self.web_port, width=8)
+        self.web_port_entry.grid(row=1, column=1, sticky="w", pady=(6, 0))
+        self.web_auth_check = ttk.Checkbutton(
+            web, text="Require a password (recommended)",
+            variable=self.web_auth, command=self._web_toggle)
+        self.web_auth_check.grid(
+            row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        ttk.Label(web, text="Password:").grid(
+            row=3, column=0, sticky="w", pady=(6, 0))
+        self.web_password_entry = ttk.Entry(
+            web, textvariable=self.web_password, show="•", width=26)
+        self.web_password_entry.grid(
+            row=3, column=1, sticky="w", pady=(6, 0))
+        self.web_keep_label = ttk.Label(
+            web, text="", foreground="#555555")
+        self.web_keep_label.grid(
+            row=4, column=0, columnspan=2, sticky="w", pady=(2, 0))
+        self.web_note_label = ttk.Label(
+            web, textvariable=self.web_note, foreground="#555555",
+            justify="left", wraplength=540)
+        self.web_note_label.grid(
+            row=5, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        web_buttons = ttk.Frame(web)
+        web_buttons.grid(row=6, column=0, columnspan=2, sticky="w",
+                         pady=(6, 0))
+        ttk.Button(web_buttons, text="Save web settings",
+                   command=self._save_web).pack(side="left")
+        ttk.Button(web_buttons, text="Open page",
+                   command=self._open_web).pack(side="left", padx=(6, 0))
+        self._load_web()
+
         log_frame = ttk.LabelFrame(frame, text="Service log (tail)", padding=6)
-        log_frame.grid(row=3, column=0, sticky="nsew", pady=(12, 0))
+        log_frame.grid(row=4, column=0, sticky="nsew", pady=(12, 0))
         log_frame.columnconfigure(0, weight=1)
         log_frame.rowconfigure(0, weight=1)
         self.log_text = tk.Text(log_frame, height=12, width=92, wrap="none",
@@ -744,7 +793,7 @@ class ServiceDialog(tk.Toplevel):
                                command=self.log_text.yview)
         scroll.grid(row=0, column=1, sticky="ns")
         self.log_text.configure(yscrollcommand=scroll.set)
-        frame.rowconfigure(3, weight=1)
+        frame.rowconfigure(4, weight=1)
 
     def _set_buttons(self, enabled: bool) -> None:
         state = "normal" if enabled else "disabled"
@@ -803,6 +852,14 @@ class ServiceDialog(tk.Toplevel):
                 if mesh.get("error"):
                     line += f" — {mesh['error']}"
                 lines.append(line)
+            web_config = getattr(self, "_web_config", None) or {}
+            if web_config.get("enabled"):
+                urls = getattr(self, "_web_urls", [])
+                line = ("Web: " + (urls[0] if urls
+                                  else f"port {web_config.get('port')}"))
+                if not web_config.get("password_hash"):
+                    line += " (no password)"
+                lines.append(line)
             self.detail_label.configure(text="\n".join(lines))
             self.start_button.configure(state="disabled")
             self.stop_button.configure(state="normal")
@@ -830,6 +887,7 @@ class ServiceDialog(tk.Toplevel):
                                         f"{self.app.service_manager.log_path})\n")
         self.log_text.see("end")
         self.log_text.configure(state="disabled")
+        self._refresh_web_note()
         self.after(1800, self._refresh)
 
     def _run(self, action: str) -> None:
@@ -911,6 +969,151 @@ class ServiceDialog(tk.Toplevel):
         self._closed = True
         self.destroy()
         self.app.open_schedules_dialog()
+
+    # -- web interface settings -----------------------------------------
+    def _load_web(self) -> None:
+        config = webui.load_config()
+        self._web_config = config
+        enabled = bool(config.get("enabled"))
+        has_password = bool(config.get("password_hash"))
+        self._web_urls = webui.describe_urls(config) if enabled else []
+        self.web_var.set(enabled)
+        self.web_port.set(str(config.get("port") or webui.DEFAULT_PORT))
+        # A page that is already open stays unchecked; a disabled page
+        # defaults to requiring a password so enabling it stays safe.
+        self.web_auth.set(has_password or not enabled)
+        self.web_password.set("")
+        self.web_keep_label.configure(
+            text=("Leave the password blank to keep the current one."
+                  if has_password
+                  else "Optional. Turn off “Require a password” to allow "
+                       "open access on the LAN."))
+        self._web_toggle()
+        self._refresh_web_note()
+
+    def _web_toggle(self) -> None:
+        enabled = self.web_var.get()
+        state = "normal" if enabled else "disabled"
+        self.web_port_entry.configure(state=state)
+        self.web_auth_check.configure(state=state)
+        password_state = ("normal" if enabled and self.web_auth.get()
+                          else "disabled")
+        self.web_password_entry.configure(state=password_state)
+
+    def _refresh_web_note(self) -> None:
+        config = getattr(self, "_web_config", None) or {}
+        running = bool(getattr(self, "_running", False))
+        urls = list(getattr(self, "_web_urls", []))
+        if not config.get("enabled"):
+            text = ("Off. No network listener is opened unless this is "
+                    "enabled.")
+        elif not config.get("password_hash"):
+            if running and urls:
+                text = (f"Open access at {urls[0]} — no password. Anyone "
+                        "on the LAN can control your devices.")
+            elif running:
+                text = ("Running without a password. Anyone on the LAN can "
+                        "control your devices.")
+            else:
+                text = ("Configured without a password. When the service "
+                        "starts, anyone on the LAN can control your devices.")
+        elif running and urls:
+            text = (f"Running at {urls[0]} — open that address on a phone "
+                    "on the same network.")
+        elif running:
+            text = (f"Running on port {config.get('port')}, but no LAN "
+                    "address was found.")
+        elif urls:
+            text = (f"Configured for {urls[0]}. Start the service to use it.")
+        else:
+            text = (f"Configured for port {config.get('port')}. Start the "
+                    "service to use it.")
+        self.web_note.set(text)
+
+    def _save_web(self) -> None:
+        config = webui.load_config()
+        try:
+            port = int(str(self.web_port.get()).strip()
+                       or webui.DEFAULT_PORT)
+        except ValueError:
+            messagebox.showerror("Web settings",
+                                 "The web port must be a number.",
+                                 parent=self)
+            return
+        if not 1024 <= port <= 65535:
+            messagebox.showerror(
+                "Web settings", "Use a port between 1024 and 65535.",
+                parent=self)
+            return
+        enabled = bool(self.web_var.get())
+        require = bool(self.web_auth.get())
+        # Keep the password exactly as typed; login sends the raw value too.
+        password = self.web_password.get()
+        was_open = (bool(self._web_config.get("enabled"))
+                    and not self._web_config.get("password_hash"))
+        if enabled and not require and not was_open:
+            if not messagebox.askyesno(
+                    "Open access",
+                    "Without a password, anyone on the same network can "
+                    "control your plugs and bulbs. Continue?", parent=self):
+                return
+        config["port"] = port
+        config["enabled"] = enabled
+        if require:
+            if password:
+                webui.set_password(config, password)
+            elif enabled and not config.get("password_hash"):
+                messagebox.showerror(
+                    "Web settings",
+                    "Enter a password, or turn off “Require a password” to "
+                    "allow open access.", parent=self)
+                return
+        else:
+            webui.set_password(config, "")
+        try:
+            webui.save_config(config)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror(
+                "Web settings", f"Could not save: {exc}", parent=self)
+            return
+        self._load_web()
+        self.web_note.set(self.web_note.get() + "  Settings saved.")
+        if not self._running:
+            return
+        owned = getattr(self.app, "_service_owned", False)
+        if not (owned or service_autostart_enabled()):
+            hint = ("systemctl --user restart plugbeacon.service"
+                    if os.name != "nt"
+                    else "restart its scheduled task or launcher")
+            messagebox.showinfo(
+                "Web settings",
+                "Settings saved. This service is managed externally, so "
+                "restart it with its usual service command, for example:\n\n"
+                + hint,
+                parent=self)
+            return
+        if messagebox.askyesno(
+                "Restart the service?",
+                "The web listener starts with the service. Restart it now "
+                "to apply the new settings?", parent=self):
+            self._run("restart")
+
+    def _open_web(self) -> None:
+        urls = list(getattr(self, "_web_urls", []))
+        if not urls:
+            config = getattr(self, "_web_config", None) or {}
+            if config.get("enabled"):
+                urls = [f"http://127.0.0.1:{config.get('port')}"]
+        if not urls:
+            messagebox.showinfo(
+                "Web control",
+                "Enable the web page and save first.", parent=self)
+            return
+        if not self._running:
+            messagebox.showinfo(
+                "Web control", "Start the service first.", parent=self)
+            return
+        webbrowser.open(urls[0])
 
     def _close(self) -> None:
         self._closed = True
@@ -1165,7 +1368,9 @@ class SchedulesDialog(tk.Toplevel):
                 f"{describe_targets(schedule.targets)} now?", parent=self):
             return
         self.grab_release()
-        self.app._start_command(macs, schedule.plug_value)
+        # _start_command() takes (kind, value) rows, not bare MAC strings.
+        self.app._start_command([("plug", mac) for mac in macs],
+                                schedule.plug_value)
         self._refresh()
 
     def _run_mesh_now(self, schedule: Schedule) -> None:
@@ -1188,8 +1393,9 @@ class SchedulesDialog(tk.Toplevel):
 
         def work():
             try:
+                action, value = schedule.scheduled_action()
                 result = service_client.mesh_apply(
-                    info, schedule.targets, schedule.action, schedule.value)
+                    info, schedule.targets, action, value)
                 error = ""
             except Exception as exc:
                 result = None
@@ -1235,9 +1441,9 @@ class ScheduleEditDialog(tk.Toplevel):
 
     _ACTION_LABELS = {
         "plug": (("ON", "on"), ("OFF", "off")),
-        "mesh": (("On", "on"), ("Off", "off"), ("Brightness", "level"),
-                 ("Colour temperature", "temperature"),
-                 ("Colour", "colour")),
+        # Bulb brightness, colour temperature, and colour are configured with
+        # the “Also set” checkboxes, not the main action list.
+        "mesh": (("On", "on"), ("Off", "off")),
     }
 
     def __init__(self, app: "PlugBeaconApp", owner: SchedulesDialog,
@@ -1257,9 +1463,10 @@ class ScheduleEditDialog(tk.Toplevel):
         self._day_vars: list[tk.BooleanVar] = []
         self._mesh_devices: list[dict] = list(owner._bulbs)
         self._mesh_loading = False
-        self._initial_action = (
-            schedule.action if schedule else
-            ("level" if preset_unicast is not None else "on"))
+        self._last_primary_action = None
+        # Older bulb schedules may still have a brightness/colour main action;
+        # _load_extras() moves that into an “Also set” checkbox below.
+        self._initial_action = schedule.action if schedule else "on"
         self._build()
         self.protocol("WM_DELETE_WINDOW", self._close)
         self.grab_set()
@@ -1353,13 +1560,20 @@ class ScheduleEditDialog(tk.Toplevel):
                         command=self._kind_changed).pack(
             side="left", padx=(12, 0))
 
-        ttk.Label(frame, text="Action:").grid(row=2, column=0, sticky="w",
+        ttk.Label(frame, text="Action:").grid(row=2, column=0, sticky="nw",
                                               pady=(8, 0))
         self.action_var = tk.StringVar()
+        action_frame = ttk.Frame(frame)
+        action_frame.grid(row=2, column=1, sticky="w", padx=(6, 0),
+                          pady=(8, 0))
         self.action_box = ttk.Combobox(
-            frame, textvariable=self.action_var, state="readonly", width=18)
-        self.action_box.grid(row=2, column=1, sticky="w", padx=(6, 0),
-                             pady=(8, 0))
+            action_frame, textvariable=self.action_var, state="readonly",
+            width=18)
+        self.action_box.grid(row=0, column=0, sticky="w")
+        self.action_hint = ttk.Label(
+            action_frame, text="", foreground="#777777", justify="left",
+            wraplength=330)
+        self.action_hint.grid(row=1, column=0, sticky="w", pady=(2, 0))
         ttk.Label(frame, text="Time:").grid(row=2, column=2, sticky="e",
                                             padx=(18, 0), pady=(8, 0))
         self.time_var = tk.StringVar(
@@ -1447,36 +1661,133 @@ class ScheduleEditDialog(tk.Toplevel):
             side="left")
 
         self.temp_frame = ttk.Frame(self.value_frame)
-        ttk.Label(self.temp_frame, text="Colour temperature:").pack(
-            side="left")
+        ttk.Label(self.temp_frame, text="Colour temperature:").grid(
+            row=0, column=0, sticky="w")
         self.temp_var = tk.StringVar(
             value=str(self.schedule.value)
             if self.schedule and self.schedule.action == "temperature"
             else "2700")
         ttk.Spinbox(self.temp_frame, from_=1000, to=10000, increment=100,
-                    width=7, textvariable=self.temp_var).pack(
-            side="left", padx=(6, 2))
-        ttk.Label(self.temp_frame, text="K (1000–10000)").pack(side="left")
+                    width=7, textvariable=self.temp_var).grid(
+            row=0, column=1, sticky="w", padx=(6, 2))
+        ttk.Label(self.temp_frame, text="K (1000–10000)").grid(
+            row=0, column=2, sticky="w")
+        temp_presets = ttk.Frame(self.temp_frame)
+        temp_presets.grid(row=1, column=0, columnspan=3, sticky="w",
+                          pady=(4, 0))
+        ttk.Label(temp_presets, text="Presets:", foreground="#777777").pack(
+            side="left")
+        for label, kelvin in (("Warm 2700 K", 2700),
+                              ("Neutral 4000 K", 4000),
+                              ("Cool 6500 K", 6500)):
+            ttk.Button(temp_presets, text=label,
+                       command=lambda value=kelvin: self.temp_var.set(
+                           str(value))).pack(side="left", padx=(4, 0))
 
         self.colour_frame = ttk.Frame(self.value_frame)
-        ttk.Label(self.colour_frame, text="Colour:").pack(side="left")
+        ttk.Label(self.colour_frame, text="Colour:").grid(
+            row=0, column=0, sticky="w")
         self.colour_var = tk.StringVar(
             value=str(self.schedule.value)
             if self.schedule and self.schedule.action == "colour"
             else "#ffcc88")
         self.colour_entry = ttk.Entry(self.colour_frame, width=10,
                                       textvariable=self.colour_var)
-        self.colour_entry.pack(side="left", padx=(6, 4))
+        self.colour_entry.grid(row=0, column=1, sticky="w", padx=(6, 4))
         self.colour_swatch = tk.Label(self.colour_frame, text="     ",
                                       relief="solid", borderwidth=1)
-        self.colour_swatch.pack(side="left", padx=(0, 6))
+        self.colour_swatch.grid(row=0, column=2, sticky="w", padx=(0, 6))
+        ttk.Button(self.colour_frame, text="Choose…",
+                   command=self._choose_colour).grid(
+            row=0, column=3, sticky="w", padx=(0, 6))
         ttk.Button(self.colour_frame, text="Preview",
-                   command=self._update_swatch).pack(side="left")
-        ttk.Label(self.colour_frame, text="#rrggbb").pack(
-            side="left", padx=(6, 0))
+                   command=self._update_swatch).grid(
+            row=0, column=4, sticky="w")
+        ttk.Label(self.colour_frame, text="#rrggbb").grid(
+            row=0, column=5, sticky="w", padx=(6, 0))
+        self.colour_entry.bind("<KeyRelease>",
+                               lambda _event: self._update_swatch())
+        colour_presets = ttk.Frame(self.colour_frame)
+        colour_presets.grid(row=1, column=0, columnspan=6, sticky="w",
+                            pady=(4, 0))
+        ttk.Label(colour_presets, text="Presets:",
+                  foreground="#777777").pack(side="left")
+        for label, colour in (("Warm white", "#ffcc88"),
+                              ("White", "#ffffff"),
+                              ("Red", "#ff0000"),
+                              ("Green", "#00ff00"),
+                              ("Blue", "#0000ff"),
+                              ("Purple", "#8000ff")):
+            ttk.Button(colour_presets, text=label,
+                       command=lambda value=colour: self._set_colour(
+                           value)).pack(side="left", padx=(4, 0))
+
+        self.extras_frame = ttk.LabelFrame(
+            frame, text="Also set in the same run (optional)", padding=8)
+        self.extras_frame.grid(row=6, column=0, columnspan=5, sticky="ew",
+                               pady=(8, 0))
+        self.extras_frame.columnconfigure(1, weight=1)
+
+        self.extra_level_var = tk.BooleanVar(value=False)
+        self.extra_level_check = ttk.Checkbutton(
+            self.extras_frame, text="Brightness",
+            variable=self.extra_level_var,
+            command=self._sync_extra_states)
+        self.extra_level_check.grid(row=0, column=0, sticky="w")
+        self.extra_level_value = tk.StringVar(value="50")
+        self.extra_level_box = ttk.Spinbox(
+            self.extras_frame, from_=0, to=100, width=6,
+            textvariable=self.extra_level_value)
+        self.extra_level_box.grid(row=0, column=1, sticky="w", padx=(8, 2))
+        ttk.Label(self.extras_frame, text="%").grid(
+            row=0, column=2, sticky="w")
+
+        self.extra_temp_var = tk.BooleanVar(value=False)
+        self.extra_temp_check = ttk.Checkbutton(
+            self.extras_frame, text="Colour temperature",
+            variable=self.extra_temp_var,
+            command=self._sync_extra_states)
+        self.extra_temp_check.grid(row=1, column=0, sticky="w")
+        self.extra_temp_value = tk.StringVar(value="2700")
+        self.extra_temp_box = ttk.Spinbox(
+            self.extras_frame, from_=1000, to=10000, increment=100,
+            width=7, textvariable=self.extra_temp_value)
+        self.extra_temp_box.grid(row=1, column=1, sticky="w", padx=(8, 2))
+        ttk.Label(self.extras_frame, text="K").grid(
+            row=1, column=2, sticky="w")
+
+        self.extra_colour_var = tk.BooleanVar(value=False)
+        self.extra_colour_check = ttk.Checkbutton(
+            self.extras_frame, text="Colour",
+            variable=self.extra_colour_var,
+            command=self._sync_extra_states)
+        self.extra_colour_check.grid(row=2, column=0, sticky="w")
+        extra_colour_row = ttk.Frame(self.extras_frame)
+        extra_colour_row.grid(row=2, column=1, columnspan=2, sticky="w",
+                              padx=(8, 0))
+        self.extra_colour_value = tk.StringVar(value="#ffcc88")
+        self.extra_colour_entry = ttk.Entry(
+            extra_colour_row, width=10,
+            textvariable=self.extra_colour_value)
+        self.extra_colour_entry.pack(side="left")
+        self.extra_colour_swatch = tk.Label(
+            extra_colour_row, text="     ", relief="solid", borderwidth=1)
+        self.extra_colour_swatch.pack(side="left", padx=(4, 4))
+        self.extra_colour_choose = ttk.Button(
+            extra_colour_row, text="Choose…",
+            command=self._choose_extra_colour)
+        self.extra_colour_choose.pack(side="left")
+        self.extra_colour_entry.bind(
+            "<KeyRelease>", lambda _event: self._update_extra_swatch())
+        ttk.Label(
+            self.extras_frame,
+            text="The main Action above runs first; checked extras run after "
+                 "it.",
+            foreground="#777777").grid(
+            row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
         self.advanced = ttk.Frame(frame)
-        self.advanced.grid(row=6, column=0, columnspan=5, sticky="w",
+        self.advanced.grid(row=7, column=0, columnspan=5, sticky="w",
                            pady=(10, 0))
         self.repeats_label = ttk.Label(self.advanced, text="Frames:")
         self.repeats_label.pack(side="left")
@@ -1507,12 +1818,13 @@ class ScheduleEditDialog(tk.Toplevel):
                                                         padx=(18, 0))
 
         buttons = ttk.Frame(frame)
-        buttons.grid(row=7, column=0, columnspan=5, sticky="ew",
+        buttons.grid(row=8, column=0, columnspan=5, sticky="ew",
                      pady=(12, 0))
         ttk.Button(buttons, text="Save", command=self._save).pack(side="left")
         ttk.Button(buttons, text="Cancel", command=self._close).pack(
             side="left", padx=(6, 0))
 
+        self._load_extras()
         self._kind_changed(first=True)
 
     # -- state -----------------------------------------------------------
@@ -1520,6 +1832,11 @@ class ScheduleEditDialog(tk.Toplevel):
         kind = self.kind_var.get()
         labels = [label for label, _action in self._ACTION_LABELS[kind]]
         self.action_box.configure(values=labels)
+        self.action_hint.configure(
+            text=("Choose On or Off; “Also set” changes brightness, colour, "
+                  "or colour temperature without changing power."
+                  if kind == "mesh" else
+                  "Choose “Mesh bulb” above to schedule a bulb."))
         wanted = (self._initial_action if first else
                   self.schedule.action if self.schedule else None)
         valid = [action for _label, action in self._ACTION_LABELS[kind]]
@@ -1550,6 +1867,34 @@ class ScheduleEditDialog(tk.Toplevel):
 
     def _sync_value_widgets(self) -> None:
         action = self._current_action()
+        previous = self._last_primary_action
+        if (self.kind_var.get() == "mesh"
+                and previous in ("level", "temperature", "colour")
+                and action in ("level", "temperature", "colour")
+                and previous != action):
+            # Keep the old main setting as an extra when the user changes
+            # the main action, so a combined rule does not silently lose it.
+            if previous == "level":
+                self.extra_level_var.set(True)
+                self.extra_level_value.set(self.level_var.get())
+            elif previous == "temperature":
+                self.extra_temp_var.set(True)
+                self.extra_temp_value.set(self.temp_var.get())
+            elif previous == "colour":
+                self.extra_colour_var.set(True)
+                self.extra_colour_value.set(self.colour_var.get())
+        if previous not in (None, action):
+            # If the user promotes an “Also set” item to the main action,
+            # keep the value they already entered for it.
+            if action == "level" and self.extra_level_var.get():
+                self.level_var.set(self.extra_level_value.get())
+            elif action == "temperature" and self.extra_temp_var.get():
+                self.temp_var.set(self.extra_temp_value.get())
+            elif action == "colour" and self.extra_colour_var.get():
+                self._set_colour(self.extra_colour_value.get())
+        self._last_primary_action = action
+        if hasattr(self, "extras_frame"):
+            self._sync_extra_states()
         if self.kind_var.get() != "mesh" or action not in (
                 "level", "temperature", "colour"):
             self.value_frame.grid_remove()
@@ -1563,6 +1908,92 @@ class ScheduleEditDialog(tk.Toplevel):
         selected.pack(anchor="w")
         if action == "colour":
             self._update_swatch()
+
+    def _load_extras(self) -> None:
+        """Populate the “Also set” controls from a saved bulb schedule."""
+        if not self.schedule or self.schedule.kind != "mesh":
+            return
+        steps = list(self.schedule.steps or [])
+        if steps:
+            primary, extras = steps[0], steps[1:]
+        else:  # pragma: no cover - mesh schedules always have a primary step
+            primary = {"action": self.schedule.action,
+                       "value": self.schedule.value}
+            extras = []
+        if primary.get("action") in ("level", "temperature", "colour"):
+            # Older schedules used a deeper setting as the main action; keep
+            # its value as an “Also set” option so saving does not lose it.
+            self._set_extra(primary.get("action"), primary.get("value"))
+        for step in extras:
+            self._set_extra(step.get("action"), step.get("value"))
+        self._update_extra_swatch()
+
+    def _set_extra(self, action, value) -> None:
+        if action == "level":
+            self.extra_level_var.set(True)
+            self.extra_level_value.set(str(value))
+        elif action == "temperature":
+            self.extra_temp_var.set(True)
+            self.extra_temp_value.set(str(value))
+        elif action == "colour":
+            self.extra_colour_var.set(True)
+            self.extra_colour_value.set(str(value))
+
+    def _sync_extra_states(self) -> None:
+        """Show extras for bulbs and disable the one used as the main action."""
+        if not hasattr(self, "extras_frame"):
+            return
+        if self.kind_var.get() != "mesh":
+            self.extras_frame.grid_remove()
+            return
+        self.extras_frame.grid()
+        primary = self._current_action()
+        self.extras_frame.configure(
+            text="Also set in the same run (optional)")
+        rows = (
+            ("level", self.extra_level_check, self.extra_level_var,
+             (self.extra_level_box,)),
+            ("temperature", self.extra_temp_check, self.extra_temp_var,
+             (self.extra_temp_box,)),
+            ("colour", self.extra_colour_check, self.extra_colour_var,
+             (self.extra_colour_entry, self.extra_colour_choose)),
+        )
+        for action, check, variable, widgets in rows:
+            disabled = action == primary
+            check.configure(state="disabled" if disabled else "normal")
+            state = ("normal" if variable.get() and not disabled
+                     else "disabled")
+            for widget in widgets:
+                widget.configure(state=state)
+        self._update_extra_swatch()
+
+    def _choose_extra_colour(self) -> None:
+        initial = self.extra_colour_value.get().strip()
+        if not _is_hex_colour(initial):
+            initial = "#ffcc88"
+        _rgb, chosen = colorchooser.askcolor(
+            color=initial, parent=self, title="Choose additional bulb colour")
+        if chosen:
+            self.extra_colour_value.set(chosen.lower())
+            self._update_extra_swatch()
+
+    def _update_extra_swatch(self) -> None:
+        value = self.extra_colour_value.get().strip()
+        self.extra_colour_swatch.configure(
+            bg=value if _is_hex_colour(value) else "#d9d9d9")
+
+    def _set_colour(self, value: str) -> None:
+        self.colour_var.set(str(value))
+        self._update_swatch()
+
+    def _choose_colour(self) -> None:
+        initial = self.colour_var.get().strip()
+        if not _is_hex_colour(initial):
+            initial = "#ffcc88"
+        _rgb, chosen = colorchooser.askcolor(
+            color=initial, parent=self, title="Choose bulb colour")
+        if chosen:
+            self._set_colour(chosen.lower())
 
     def _update_swatch(self) -> None:
         value = self.colour_var.get().strip()
@@ -1691,6 +2122,7 @@ class ScheduleEditDialog(tk.Toplevel):
                     parent=self)
                 return
         value = None
+        steps = None
         if kind == "mesh":
             if action == "level":
                 value = self.level_var.get()
@@ -1698,6 +2130,18 @@ class ScheduleEditDialog(tk.Toplevel):
                 value = self.temp_var.get()
             elif action == "colour":
                 value = self.colour_var.get().strip()
+            steps = [{"action": action, "value": value}]
+            if self.extra_level_var.get() and action != "level":
+                steps.append({"action": "level",
+                              "value": self.extra_level_value.get()})
+            if self.extra_temp_var.get() and action != "temperature":
+                steps.append({"action": "temperature",
+                              "value": self.extra_temp_value.get()})
+            if self.extra_colour_var.get() and action != "colour":
+                steps.append({"action": "colour",
+                              "value": self.extra_colour_value.get().strip()})
+            if len(steps) == 1:
+                steps = None
         try:
             schedule = Schedule(
                 id=self.schedule.id if self.schedule else None,
@@ -1706,6 +2150,7 @@ class ScheduleEditDialog(tk.Toplevel):
                 kind=kind,
                 action=action,
                 value=value,
+                steps=steps,
                 at=self.time_var.get().strip(),
                 days=days,
                 targets=targets,
@@ -4213,6 +4658,10 @@ class PlugBeaconApp(tk.Tk):
 
     def _start_command(self, rows, value: int,
                        skip_unavailable_bulbs: bool = False) -> None:
+        """Send to ``(kind, value)`` rows.
+
+        Each row is ``("plug", mac)`` or ``("bulb", unicast)``.
+        """
         if self._busy:
             self.log("Ignored: another radio action is still running.")
             return

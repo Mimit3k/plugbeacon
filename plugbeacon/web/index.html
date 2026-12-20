@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#14181d">
+<meta name="color-scheme" content="light dark">
+<title>PlugBeacon</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body class="app">
+<header class="topbar">
+  <div class="brand">
+    <span id="radio-dot" class="dot" aria-hidden="true"></span>
+    <span>PlugBeacon</span>
+  </div>
+  <button id="logout" class="ghost small" type="button" hidden>Log out</button>
+</header>
+
+<nav class="tabs" role="tablist" aria-label="Sections">
+  <button class="tab is-active" type="button" role="tab" data-tab="devices" aria-selected="true">Devices</button>
+  <button class="tab" type="button" role="tab" data-tab="schedules" aria-selected="false">Schedules</button>
+  <button class="tab" type="button" role="tab" data-tab="retries" aria-selected="false">Retries <span id="retry-badge" class="badge" hidden>0</span></button>
+</nav>
+
+<main>
+  <section id="panel-devices" class="panel is-active" role="tabpanel">
+    <div id="service-note" class="note" hidden></div>
+
+    <div class="section-head">
+      <h2>Plugs</h2>
+      <div class="bulk">
+        <button type="button" class="ghost small" data-bulk-plugs="1">All on</button>
+        <button type="button" class="ghost small" data-bulk-plugs="0">All off</button>
+      </div>
+    </div>
+    <div id="plugs" class="cards"></div>
+    <p id="plugs-empty" class="muted empty" hidden>No plugs saved yet. Add one in the desktop app.</p>
+
+    <div class="section-head">
+      <h2>Bulbs</h2>
+      <span id="bulb-count" class="muted"></span>
+    </div>
+    <div id="bulbs" class="cards"></div>
+    <p id="bulbs-empty" class="muted empty" hidden>No mesh bulbs saved yet.</p>
+  </section>
+
+  <section id="panel-schedules" class="panel" role="tabpanel">
+    <div class="section-head">
+      <h2>Schedules</h2>
+      <button id="new-schedule" class="primary small" type="button">New schedule</button>
+    </div>
+    <div id="schedules" class="cards"></div>
+    <p id="schedules-empty" class="muted empty" hidden>No schedules yet.</p>
+  </section>
+
+  <section id="panel-retries" class="panel" role="tabpanel">
+    <div class="section-head">
+      <h2>Pending retries</h2>
+      <button id="cancel-retries" class="danger small" type="button">Cancel all</button>
+    </div>
+    <p id="retries-summary" class="muted"></p>
+    <div id="retries" class="cards"></div>
+  </section>
+</main>
+
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+<dialog id="schedule-dialog" class="sheet">
+  <form id="schedule-form" novalidate>
+    <header class="sheet-head">
+      <h2 id="sched-title">New schedule</h2>
+      <button id="sched-close" class="icon" type="button" aria-label="Close">&times;</button>
+    </header>
+
+    <input id="sched-id" type="hidden">
+
+    <label class="field">Name
+      <input id="sched-name" type="text" maxlength="60" required placeholder="Evening lights">
+    </label>
+
+    <div class="grid2">
+      <label class="field">Device type
+        <select id="sched-kind">
+          <option value="plug">Plugs</option>
+          <option value="mesh">Bulbs</option>
+        </select>
+      </label>
+      <label class="field">Action
+        <select id="sched-action"></select>
+      </label>
+    </div>
+
+    <p id="sched-action-hint" class="muted small"></p>
+
+    <fieldset class="field" id="sched-extras" hidden>
+      <legend>Also set in the same run</legend>
+      <p id="sched-extras-note" class="muted small">The main Action runs first, then each checked extra.</p>
+      <div class="extra-row" data-extra="level">
+        <label class="inline"><input id="sched-extra-level" type="checkbox"> Brightness</label>
+        <input id="sched-extra-level-value" type="number" min="0" max="100" step="1" value="50" aria-label="Additional brightness">
+        <span class="muted">%</span>
+      </div>
+      <div class="extra-row" data-extra="temperature">
+        <label class="inline"><input id="sched-extra-temp" type="checkbox"> Colour temperature</label>
+        <input id="sched-extra-temp-value" type="range" min="1000" max="10000" step="100" value="2700" aria-label="Additional colour temperature">
+        <output id="sched-extra-temp-out">2700 K</output>
+      </div>
+      <div class="extra-row" data-extra="colour">
+        <label class="inline"><input id="sched-extra-colour" type="checkbox"> Colour</label>
+        <input id="sched-extra-colour-value" type="color" value="#ffcc88" aria-label="Additional colour">
+        <span id="sched-extra-colour-hex" class="muted">#ffcc88</span>
+      </div>
+    </fieldset>
+
+    <div class="grid2">
+      <label class="field">Time
+        <input id="sched-time" type="time" required>
+      </label>
+      <label class="field">Grace (minutes)
+        <input id="sched-grace" type="number" min="0" max="1440" step="1" value="30">
+      </label>
+    </div>
+
+    <fieldset class="field">
+      <legend>Days</legend>
+      <div class="chips" id="sched-days"></div>
+      <div class="chips quick">
+        <button type="button" class="ghost small" data-days="daily">Daily</button>
+        <button type="button" class="ghost small" data-days="weekdays">Weekdays</button>
+        <button type="button" class="ghost small" data-days="weekends">Weekends</button>
+      </div>
+    </fieldset>
+
+    <fieldset class="field">
+      <legend>Targets</legend>
+      <label class="inline"><input id="sched-all" type="checkbox"> All devices</label>
+      <div id="sched-targets" class="targets"></div>
+    </fieldset>
+
+    <details class="advanced">
+      <summary>Advanced radio settings</summary>
+      <div class="grid2">
+        <label class="field">Repeats
+          <input id="sched-repeats" type="number" min="1" max="12" step="1" value="6">
+        </label>
+        <label class="field">Hold (seconds)
+          <input id="sched-hold" type="number" min="0.05" max="5" step="0.05" value="0.4">
+        </label>
+      </div>
+    </details>
+
+    <p id="sched-error" class="error" hidden></p>
+
+    <footer class="sheet-foot">
+      <button id="sched-cancel" class="ghost" type="button">Cancel</button>
+      <button id="sched-save" class="primary" type="submit">Save schedule</button>
+    </footer>
+  </form>
+</dialog>
+
+<script type="module" src="/app.js"></script>
+</body>
+</html>

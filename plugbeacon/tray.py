@@ -13,8 +13,10 @@ Clicking the icon opens the window and right-clicking opens the menu with
 show, start, stop, restart, and quit.  One-click opening needs a desktop
 toolkit that reports a primary click: the GTK status icon (used when the
 desktop has a classic tray) and the Windows notification area both do.  On
-AppIndicator hosts the icon is opened by the panel itself, so the first menu
-entry does the same job.
+AppIndicator hosts, including Cinnamon, the icon is opened by the panel
+itself, so the first menu entry does the same job.  Cinnamon uses
+AppIndicator by default because its XEmbed systray applet can lose the
+menu's pointer grab.
 
 Both packages are optional: when they are missing the GUI simply logs that the
 tray is unavailable and keeps working normally.
@@ -189,13 +191,25 @@ def _x11_tray_available() -> bool:
         return False
 
 
+def _desktop_is_cinnamon() -> bool:
+    """Whether this session is Cinnamon (X11 or Wayland)."""
+    for key in ("XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP",
+                "DESKTOP_SESSION"):
+        if "cinnamon" in os.environ.get(key, "").lower():
+            return True
+    return False
+
+
 def preferred_backend() -> str:
     """Pick the pystray backend that gives the best click behaviour.
 
     ``PLUGBEACON_TRAY_BACKEND`` may be ``auto`` (default), ``gtk``, or
-    ``appindicator``.  In auto mode a classic X11 tray gets the GTK status
-    icon, whose primary click activates the default menu item.  Everything
-    else (GNOME, Wayland, Windows) keeps the normal pystray backend.
+    ``appindicator``.  In auto mode Cinnamon uses the AppIndicator backend:
+    it exposes both an XEmbed tray and an AppIndicator host, and its XEmbed
+    forwarding is known to lose the right-click menu's pointer grab.  A
+    classic X11 tray without AppIndicator support gets the GTK status icon,
+    whose primary click activates the default menu item.  Everything else
+    (GNOME, Wayland, Windows) keeps the normal pystray backend.
     """
     if os.name == "nt":
         return "default"
@@ -204,9 +218,35 @@ def preferred_backend() -> str:
         return override
     if override in ("default", "pystray"):
         return "default"
+    if _desktop_is_cinnamon():
+        return "appindicator"
     if _x11_tray_available():
         return "gtk"
     return "default"
+
+
+def _fix_gtk_popup(backend) -> None:
+    """Pass the popup signal's button/time through to ``Gtk.Menu.popup``.
+
+    pystray's GTK backend currently uses button 0 and
+    ``Gtk.get_current_event_time()``.  ``Gtk.StatusIcon::popup-menu`` already
+    supplies the correct button and timestamp, and the GTK documentation says
+    to use them.  Cinnamon's systray applet forwards clicks as synthetic X
+    events, where the current event can be stale; the menu then loses its
+    pointer grab and closes as soon as the button is released.  Using the
+    signal arguments fixes that path without changing any other backend.
+    """
+    Gtk = getattr(backend, "Gtk", None)
+    if Gtk is None:
+        return
+
+    def _on_status_icon_popup_menu(self, status_icon, button, activate_time):
+        if self._menu_handle:
+            self._menu_handle.popup(
+                None, None, Gtk.StatusIcon.position_menu,
+                self._status_icon, button, activate_time)
+
+    backend.Icon._on_status_icon_popup_menu = _on_status_icon_popup_menu
 
 
 class _TrayLock:
@@ -349,10 +389,20 @@ class TrayIcon:
             except Exception:
                 backend = pystray
 
+        # The default backend may still be GTK, for example on Cinnamon when
+        # AppIndicator support is missing, so patch the class that is really
+        # used rather than only the explicitly selected module.
+        if getattr(backend.Icon, "__module__", "") == "pystray._gtk":
+            module = sys.modules.get("pystray._gtk")
+            if module is not None:
+                _fix_gtk_popup(module)
+
         icon = backend.Icon(
             "plugbeacon", icon_image(STOPPED_COLOUR), self._title(),
             self._menu(pystray))
-        self._backend_name = getattr(backend, "__name__", str(backend))
+        self._backend_name = (
+            getattr(backend.Icon, "__module__", "")
+            or getattr(backend, "__name__", str(backend)))
         self._hook_primary_click(icon)
         return icon
 

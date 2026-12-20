@@ -370,8 +370,8 @@ def command_schedule(args) -> int:
                 info = manager.info()
                 if info is None:
                     raise ServiceError("the service is not running")
-                result = mesh_apply(info, schedule.targets,
-                                    schedule.action, schedule.value)
+                action, value = schedule.scheduled_action()
+                result = mesh_apply(info, schedule.targets, action, value)
                 print(f"ran “{schedule.name}” via service: "
                       f"{result.get('applied', 0)} bulb(s)")
                 for item in result.get("results") or []:

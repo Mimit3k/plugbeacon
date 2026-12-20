@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#14181d">
+<title>Sign in — PlugBeacon</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body class="login">
+<main class="login-card">
+  <h1>PlugBeacon</h1>
+  <p class="muted">Local control for plugs and mesh bulbs. Enter the web password set in the desktop app.</p>
+  <form id="login-form">
+    <label class="field">Password
+      <input id="login-password" type="password" autocomplete="current-password" required autofocus>
+    </label>
+    <p id="login-error" class="error" hidden></p>
+    <button class="primary wide" type="submit">Sign in</button>
+  </form>
+</main>
+<script src="/login.js"></script>
+</body>
+</html>

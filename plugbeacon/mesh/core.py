@@ -389,6 +389,7 @@ class State:
                 "saturation": entry.get("saturation"),
                 "temperature": entry.get("temperature"),
                 "mode": entry.get("mode"),
+                "last_level_pct": entry.get("last_level_pct"),
             })
         return out
 
@@ -1582,16 +1583,15 @@ class Link:
         pct = max(0, min(100, int(pct)))
         has_onoff = self.has(MODEL_GENERIC_ONOFF_SERVER)
         if has_onoff:
-            # Brightness is also a power request: any level above zero turns
-            # the lamp on, while zero turns it off.  Without this, a scheduled
-            # "dim to 20%" on a lamp that is off would change the model's
-            # level but leave the LED dark.
-            await self.request(
-                generic_onoff_set(pct > 0, _tid()), OP_GENERIC_ONOFF_STATUS)
-            if pct > 0:
+            if pct <= 0:
+                # Zero is still a power request: it turns the lamp off.  A
+                # positive level only changes the stored brightness, so a
+                # lamp that is off stays off until it is explicitly switched
+                # on (the lightness models keep their value while off).
+                await self.request(
+                    generic_onoff_set(False, _tid()), OP_GENERIC_ONOFF_STATUS)
+            else:
                 await self._apply_level(pct)
-        elif pct <= 0:
-            await self._apply_level(0)
         else:
             await self._apply_level(pct)
         self._remember_level_pct(pct)

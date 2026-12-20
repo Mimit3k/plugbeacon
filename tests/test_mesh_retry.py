@@ -338,6 +338,27 @@ class HubRetryIntegrationTests(unittest.TestCase):
                                       source="schedule “All on”")
         self.assertEqual(self.hub._mesh_retries.pending(), {})
 
+    def test_multi_step_retry_keeps_every_step(self) -> None:
+        steps = [
+            {"action": "level", "value": 20},
+            {"action": "temperature", "value": 2700},
+        ]
+        self.mesh.results = {2: False}
+        self.hub.mesh_apply_scheduled(
+            ["*"], "multi", steps, source="schedule “Combo”")
+        self.assertEqual(self.mesh.calls, [(["*"], "multi", steps)])
+        pending = self.hub._mesh_retries.pending()
+        self.assertEqual(pending[2][:2], ("multi", steps))
+        reply = self.hub.mesh_retries()
+        self.assertEqual(reply["retries"][0]["action_text"],
+                         "20% + 2700 K")
+
+        self.clock.now = 1060.0
+        self.mesh.results = {2: True}
+        self.assertEqual(self.hub._mesh_retries.run_due(), 1)
+        self.assertEqual(self.mesh.calls[-1], (["0x0002"], "multi", steps))
+        self.assertEqual(self.hub._mesh_retries.pending(), {})
+
     def test_initial_failure_still_queues_retries(self) -> None:
         self.mesh.error = RuntimeError("no proxy advert seen")
         with self.assertRaises(RuntimeError):

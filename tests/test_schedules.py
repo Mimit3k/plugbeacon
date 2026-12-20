@@ -58,7 +58,7 @@ class VersionOneCompatibilityTests(unittest.TestCase):
         store = ScheduleStore(str(self.path))
         store.save()
         data = json.loads(self.path.read_text(encoding="utf-8"))
-        self.assertEqual(data["version"], 2)
+        self.assertEqual(data["version"], 3)
         self.assertEqual(data["schedules"][0]["kind"], "plug")
         if os.name != "nt":
             mode = stat.S_IMODE(self.path.stat().st_mode)
@@ -105,6 +105,113 @@ class MeshScheduleTests(unittest.TestCase):
         self.assertEqual(colour.describe_action(), "#ff0000")
         self.assertEqual(Schedule.from_json(colour.to_json()).value,
                          "#ff0000")
+
+    def test_multi_step_round_trip_and_dispatch(self) -> None:
+        steps = [
+            {"action": "level", "value": 35},
+            {"action": "temperature", "value": 3000},
+            {"action": "colour", "value": "#123456"},
+        ]
+        schedule = Schedule(
+            name="Combo", kind="mesh", action="level", value=35,
+            steps=steps, at="20:30", days=[0, 1], targets=["0x0002"])
+        self.assertEqual(schedule.action, "level")
+        self.assertEqual(schedule.value, 35)
+        self.assertEqual(schedule.steps, steps)
+        self.assertEqual(schedule.describe_action(),
+                         "35% + 3000 K + #123456")
+        self.assertEqual(schedule.scheduled_action(), ("multi", steps))
+        self.assertEqual(schedule.to_json()["steps"], steps)
+
+        restored = Schedule.from_json(schedule.to_json())
+        self.assertEqual(restored.steps, steps)
+        self.assertEqual(restored.scheduled_action(), ("multi", steps))
+
+    def test_steps_can_be_supplied_as_extra_actions(self) -> None:
+        schedule = Schedule(
+            name="Combo", kind="mesh", action="level", value=20,
+            steps=[{"action": "temperature", "value": 2700}],
+            at="20:00", days=[0], targets=["0x0002"])
+        self.assertEqual(schedule.steps, [
+            {"action": "level", "value": 20},
+            {"action": "temperature", "value": 2700},
+        ])
+        self.assertEqual(schedule.scheduled_action()[0], "multi")
+
+    def test_steps_can_define_the_primary_value(self) -> None:
+        schedule = Schedule(
+            name="Combo", kind="mesh", action="level",
+            steps=[{"action": "level", "value": 45},
+                   {"action": "colour", "value": "#abcdef"}],
+            at="20:00", days=[0], targets=["0x0002"])
+        self.assertEqual(schedule.value, 45)
+        self.assertEqual(schedule.scheduled_action()[0], "multi")
+        with self.assertRaises(ValueError):
+            Schedule(
+                name="Bad", kind="mesh", action="level", value=None,
+                steps=[{"action": "temperature", "value": 2700}],
+                at="20:00", days=[0], targets=["0x0002"])
+
+    def test_duplicate_step_action_keeps_the_last_value(self) -> None:
+        schedule = Schedule(
+            name="Combo", kind="mesh", action="level", value=20,
+            steps=[{"action": "level", "value": 40},
+                   {"action": "temperature", "value": 2700}],
+            at="20:00", days=[0], targets=["0x0002"])
+        self.assertEqual(schedule.steps, [
+            {"action": "level", "value": 40},
+            {"action": "temperature", "value": 2700},
+        ])
+
+    def test_single_step_schedule_keeps_the_legacy_action(self) -> None:
+        schedule = Schedule(
+            name="Dim", kind="mesh", action="level", value=20,
+            at="20:00", days=[0], targets=["0x0002"])
+        self.assertEqual(schedule.scheduled_action(), ("level", 20))
+        self.assertNotIn("steps", schedule.to_json())
+
+    def test_multi_step_validation_rejects_bad_steps(self) -> None:
+        cases = [
+            [{"action": "sparkle", "value": 1}],
+            [{"action": "level", "value": 101}],
+            [{"action": "temperature", "value": 999}],
+            [{"action": "colour", "value": "ff0000"}],
+            ["not a step"],
+        ]
+        for steps in cases:
+            with self.subTest(steps=steps):
+                with self.assertRaises(ValueError):
+                    Schedule(name="Bad", kind="mesh", action="on",
+                             steps=steps, at="12:00", days=[0],
+                             targets=["0x0002"])
+
+    def test_plug_schedules_reject_steps(self) -> None:
+        with self.assertRaises(ValueError):
+            Schedule(name="Bad", kind="plug", action="on",
+                     steps=[{"action": "level", "value": 20}],
+                     at="12:00", days=[0])
+
+    def test_off_can_be_combined_with_other_bulb_settings(self) -> None:
+        # Changing brightness, colour temperature, or colour does not turn the
+        # bulb on, so an Off step can be combined with those settings.
+        off_first = Schedule(
+            name="Off then dim", kind="mesh", action="off",
+            steps=[{"action": "level", "value": 20}],
+            at="12:00", days=[0], targets=["0x0002"])
+        self.assertEqual(off_first.steps, [
+            {"action": "off", "value": None},
+            {"action": "level", "value": 20},
+        ])
+        self.assertEqual(off_first.scheduled_action(),
+                         ("multi", off_first.steps))
+        off_last = Schedule(
+            name="Dim then off", kind="mesh", action="level", value=20,
+            steps=[{"action": "off", "value": None}],
+            at="12:00", days=[0], targets=["0x0002"])
+        self.assertEqual(off_last.steps, [
+            {"action": "level", "value": 20},
+            {"action": "off", "value": None},
+        ])
 
     def test_validation_rejects_bad_values(self) -> None:
         cases = [

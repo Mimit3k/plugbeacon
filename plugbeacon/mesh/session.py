@@ -409,6 +409,61 @@ class MeshSession:
         else:  # pragma: no cover - validated before the link is opened
             raise MeshError(f"unknown mesh action {action!r}")
 
+    async def _apply_step(self, link, action: str, value) -> None:
+        if action == "on":
+            action, value = "power", True
+        elif action == "off":
+            action, value = "power", False
+        await self._apply(link, action, value)
+
+    @staticmethod
+    def _normalise_steps(value) -> list[tuple[str, object]]:
+        """Validate a multi-step bulb action before opening the link."""
+        if isinstance(value, dict):
+            value = [value]
+        if not isinstance(value, (list, tuple)) or not value:
+            raise MeshError("multi action needs at least one step")
+        steps: list[tuple[str, object]] = []
+        for step in value:
+            if isinstance(step, dict):
+                action = str(step.get("action") or "").strip().lower()
+                item = step.get("value")
+            elif isinstance(step, (list, tuple)) and len(step) == 2:
+                action = str(step[0] or "").strip().lower()
+                item = step[1]
+            else:
+                raise MeshError("each step must be {action, value}")
+            if action not in ("on", "off", "level", "temperature", "colour"):
+                raise MeshError(f"unknown mesh step action {action!r}")
+            if action == "level":
+                try:
+                    item = int(item)
+                except (TypeError, ValueError) as exc:
+                    raise MeshError(
+                        "brightness must be a whole percentage 0..100") from exc
+                if not 0 <= item <= 100:
+                    raise MeshError("brightness must be between 0 and 100%")
+            elif action == "temperature":
+                try:
+                    item = int(item)
+                except (TypeError, ValueError) as exc:
+                    raise MeshError(
+                        "colour temperature must be between 1000 and 10000 K"
+                    ) from exc
+                if not 1000 <= item <= 10000:
+                    raise MeshError(
+                        "colour temperature must be between 1000 and 10000 K")
+            elif action == "colour":
+                item = str(item or "").strip().lower()
+                if (len(item) != 7 or not item.startswith("#")
+                        or any(char not in "0123456789abcdef"
+                               for char in item[1:])):
+                    raise MeshError("colour must be written as #rrggbb")
+            else:
+                item = None
+            steps.append((action, item))
+        return steps
+
     def apply(self, targets, action: str, value=None) -> dict:
         """Apply one action to several bulbs, tolerating individual failures.
 
@@ -416,15 +471,23 @@ class MeshSession:
         the mesh, otherwise a list of ``0x0002``-style addresses.  A bulb that
         was forgotten (or is out of range) is reported in the results instead
         of stopping the rest of the list.
+
+        ``action="multi"`` applies an ordered list of ``{action, value}``
+        steps to each bulb over the same link, so one schedule entry can set
+        brightness, colour temperature, and colour together.
         """
         if action not in ("power", "level", "temperature", "colour",
-                          "hue_sat", "on", "off"):
+                          "hue_sat", "on", "off", "multi"):
             raise MeshError(f"unknown mesh action {action!r}")
-        self.start()
-        if action == "on":
+        steps = None
+        if action == "multi":
+            # Validate before starting the worker or opening a GATT link.
+            steps = self._normalise_steps(value)
+        elif action == "on":
             action, value = "power", True
         elif action == "off":
             action, value = "power", False
+        self.start()
 
         devices = self._state.devices
         if isinstance(targets, str):
@@ -455,7 +518,7 @@ class MeshSession:
             raise MeshError(
                 missing[0]["error"] if missing else "the mesh has no bulbs")
 
-        timeout = max(90.0, 70.0 * len(unicasts))
+        timeout = max(90.0, 70.0 * len(unicasts) * max(1, len(steps or ())))
 
         async def _apply_all():
             async with self._op_lock:
@@ -465,7 +528,12 @@ class MeshSession:
                     name = entry.get("name") or f"0x{unicast:04x}"
                     try:
                         link = await self._link_for(unicast)
-                        await self._apply(link, action, value)
+                        if steps is None:
+                            await self._apply(link, action, value)
+                        else:
+                            for step_action, step_value in steps:
+                                await self._apply_step(
+                                    link, step_action, step_value)
                     except Exception as exc:
                         await self._drop()
                         results.append({"unicast": unicast, "name": name,
@@ -482,6 +550,10 @@ class MeshSession:
                 }
 
         return self._submit(_apply_all(), timeout=timeout)
+
+    def apply_steps(self, targets, steps) -> dict:
+        """Apply an ordered list of bulb steps to several bulbs."""
+        return self.apply(targets, "multi", steps)
 
     def scan(self, seconds: float = 10.0) -> dict:
         """List unprovisioned bulbs and reachable proxies."""
